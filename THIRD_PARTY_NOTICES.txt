@@ -1,0 +1,271 @@
+FWhisperGUI 第三方元件聲明(THIRD-PARTY NOTICES)
+=====================================================================
+
+本文件列出 FWhisperGUI 使用的第三方軟體與模型,以及各自的授權。
+FWhisperGUI 本身以 MIT License 授權(見 LICENSE)。第三方元件的著作權屬於
+各自的權利人,依各自的授權條款使用,不因本程式的 MIT 授權而改變。
+
+本文件分成三部分:
+  A. 隨 FWhisperGUI.exe 一起散布的元件(PyInstaller 打包進 exe)
+  B. 執行時由使用者自行下載、不隨本程式散布的軟體
+  C. 執行時由使用者自行下載、不隨本程式散布的模型
+
+只有 A 部分的元件由本專案散布;B、C 部分的元件是使用者按下「安裝 / 修復
+環境」「擴充元件」「下載」等按鈕時,由程式代為從官方來源下載到使用者的
+電腦。列在這裡是為了讓使用者知道自己會取得哪些軟體、各自的授權為何。
+授權條款以各專案官方公布的最新版本為準。
+
+
+=====================================================================
+A. 隨 FWhisperGUI.exe 一起散布的元件
+=====================================================================
+
+---------------------------------------------------------------------
+A-1. Python
+---------------------------------------------------------------------
+專案:https://www.python.org/
+授權:Python Software Foundation License Version 2(PSF-2.0)
+
+FWhisperGUI.exe 以 PyInstaller 打包,內含 Python 直譯器與標準函式庫。
+目前的 Release 以 Python 3.14.4 打包。exe 內另外含有 Python Windows 版附帶的
+下列元件:
+
+  元件                          授權                       授權全文
+  ----------------------------  -------------------------  ------------------------------------------
+  OpenSSL 3(libcrypto/libssl) Apache-2.0                 licenses/Python-LICENSE.txt
+  libffi                        MIT                        licenses/Python-LICENSE.txt
+  bzip2                         bzip2 License(BSD 類型)  licenses/Python-LICENSE.txt
+  Zstandard                     BSD-3-Clause               licenses/Python-LICENSE.txt
+  Tcl/Tk                        Tcl/Tk License             licenses/Python-LICENSE.txt
+  Microsoft Visual C++ 執行庫   Microsoft 可轉散發程式碼   licenses/Python-LICENSE.txt
+  zlib                          zlib License               licenses/Python-incorporated-software.txt
+  libmpdec                      BSD-2-Clause               licenses/Python-incorporated-software.txt
+  xz(liblzma)                 公眾領域 / 0BSD            https://tukaani.org/xz/
+
+其中 Microsoft 可轉散發程式碼(VCRUNTIME140.dll 等)另有散布限制,見
+Python-LICENSE.txt 的「Additional Conditions for this Windows binary build」。
+標準函式庫內其他第三方程式碼的聲明見 Python-incorporated-software.txt
+(取自 Python 3.14.4 官方文件)。這些檔案也隨 Release 附上。
+本程式未修改 Python 本身。
+
+PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2
+--------------------------------------------
+
+1. This LICENSE AGREEMENT is between the Python Software Foundation
+("PSF"), and the Individual or Organization ("Licensee") accessing and
+otherwise using this software ("Python") in source or binary form and
+its associated documentation.
+
+2. Subject to the terms and conditions of this License Agreement, PSF hereby
+grants Licensee a nonexclusive, royalty-free, world-wide license to reproduce,
+analyze, test, perform and/or display publicly, prepare derivative works,
+distribute, and otherwise use Python alone or in any derivative version,
+provided, however, that PSF's License Agreement and PSF's notice of copyright,
+i.e., "Copyright (c) 2001 Python Software Foundation; All Rights Reserved"
+are retained in Python alone or in any derivative version prepared by Licensee.
+
+3. In the event Licensee prepares a derivative work that is based on
+or incorporates Python or any part thereof, and wants to make
+the derivative work available to others as provided herein, then
+Licensee hereby agrees to include in any such work a brief summary of
+the changes made to Python.
+
+4. PSF is making Python available to Licensee on an "AS IS"
+basis.  PSF MAKES NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR
+IMPLIED.  BY WAY OF EXAMPLE, BUT NOT LIMITATION, PSF MAKES NO AND
+DISCLAIMS ANY REPRESENTATION OR WARRANTY OF MERCHANTABILITY OR FITNESS
+FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF PYTHON WILL NOT
+INFRINGE ANY THIRD PARTY RIGHTS.
+
+5. PSF SHALL NOT BE LIABLE TO LICENSEE OR ANY OTHER USERS OF PYTHON
+FOR ANY INCIDENTAL, SPECIAL, OR CONSEQUENTIAL DAMAGES OR LOSS AS
+A RESULT OF MODIFYING, DISTRIBUTING, OR OTHERWISE USING PYTHON,
+OR ANY DERIVATIVE THEREOF, EVEN IF ADVISED OF THE POSSIBILITY THEREOF.
+
+6. This License Agreement will automatically terminate upon a material
+breach of its terms and conditions.
+
+7. Nothing in this License Agreement shall be deemed to create any
+relationship of agency, partnership, or joint venture between PSF and
+Licensee.  This License Agreement does not grant permission to use PSF
+trademarks or trade name in a trademark sense to endorse or promote
+products or services of Licensee, or any third party.
+
+8. By copying, installing or otherwise using Python, Licensee
+agrees to be bound by the terms and conditions of this License
+Agreement.
+
+---------------------------------------------------------------------
+A-2. Tcl/Tk(Tkinter 圖形介面)
+---------------------------------------------------------------------
+專案:https://www.tcl.tk/
+授權:Tcl/Tk License(BSD 類型的寬鬆授權)
+隨 Python 一起打包;授權全文見 licenses/Python-LICENSE.txt。
+
+---------------------------------------------------------------------
+A-3. tkinterdnd2(拖放檔案支援)
+---------------------------------------------------------------------
+專案:https://github.com/Eliav2/tkinterdnd2(打包使用 0.7.0;
+      fork 自 https://github.com/pmgagne/tkinterdnd2)
+授權:MIT License
+
+MIT License
+
+Copyright (c) 2020 Philippe Gagné
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---------------------------------------------------------------------
+A-4. TkDND(tkinterdnd2 內含的 Tcl 擴充套件)
+---------------------------------------------------------------------
+專案:https://github.com/petasis/tkdnd
+      (tkinterdnd2 的部分編譯檔來自 https://github.com/Squiblydoo/tkdnd)
+授權:TkDND License(BSD 類型的寬鬆授權),以下為原文
+      (同 licenses/TkDND-LICENSE.txt):
+
+This software is copyrighted by:
+   Georgios Petasis, Athens, Greece.
+   e-mail: petasisg@yahoo.gr, petasis@iit.demokritos.gr
+
+   Mac portions (c) 2009-2014 Kevin Walzer/WordTech Communications LLC,
+   kw@codebykevin.com
+
+The following terms apply to all files associated with the
+software unless explicitly disclaimed in individual files.
+
+The authors hereby grant permission to use, copy, modify, distribute,
+and license this software and its documentation for any purpose, provided
+that existing copyright notices are retained in all copies and that this
+notice is included verbatim in any distributions. No written agreement,
+license, or royalty fee is required for any of the authorized uses.
+Modifications to this software may be copyrighted by their authors
+and need not follow the licensing terms described here, provided that
+the new terms are clearly indicated on the first page of each file where
+they apply.
+
+IN NO EVENT SHALL THE AUTHORS OR DISTRIBUTORS BE LIABLE TO ANY PARTY
+FOR DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES
+ARISING OUT OF THE USE OF THIS SOFTWARE, ITS DOCUMENTATION, OR ANY
+DERIVATIVES THEREOF, EVEN IF THE AUTHORS HAVE BEEN ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+THE AUTHORS AND DISTRIBUTORS SPECIFICALLY DISCLAIM ANY WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.  THIS SOFTWARE
+IS PROVIDED ON AN "AS IS" BASIS, AND THE AUTHORS AND DISTRIBUTORS HAVE
+NO OBLIGATION TO PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR
+MODIFICATIONS.
+
+GOVERNMENT USE: If you are acquiring this software on behalf of the
+U.S. government, the Government shall have only "Restricted Rights"
+in the software and related documentation as defined in the Federal 
+Acquisition Regulations (FARs) in Clause 52.227.19 (c) (2).  If you
+are acquiring the software on behalf of the Department of Defense, the
+software shall be classified as "Commercial Computer Software" and the
+Government shall have only "Restricted Rights" as defined in Clause
+252.227-7013 (c) (1) of DFARs.  Notwithstanding the foregoing, the
+authors grant the U.S. Government and others acting in its behalf
+permission to use and distribute the software in accordance with the
+terms specified in this license.
+
+---------------------------------------------------------------------
+A-5. PyInstaller bootloader 與執行期 hook
+---------------------------------------------------------------------
+專案:https://pyinstaller.org/
+著作權:Copyright (c) 2010-2023, PyInstaller Development Team
+        Copyright (c) 2005-2009, Giovanni Bajo
+        Based on previous work under copyright (c) 2002 McMillan Enterprises, Inc.
+授權:bootloader:GPL-2.0-or-later,附 bootloader 例外條款(bootloader exception)
+      執行期 hook(pyi_rth_*):Apache-2.0
+PyInstaller 本身以 GPL 授權,但其例外條款允許以 PyInstaller 打包的
+執行檔使用任何授權散布(包括本程式的 MIT 授權)。本程式未修改 PyInstaller。
+授權全文:licenses/PyInstaller-COPYING.txt(打包使用 6.22.3)
+
+
+=====================================================================
+B. 執行時由使用者下載的軟體(不隨本程式散布)
+=====================================================================
+
+B-1. 透過 pip 安裝到 %LOCALAPPDATA%\FWhisperGUI\venv(「安裝 / 修復環境」
+     與「擴充元件」)
+
+  套件                          授權                    專案
+  ----------------------------  ----------------------  ----------------------------------------------
+  faster-whisper                MIT                     https://github.com/SYSTRAN/faster-whisper
+  CTranslate2                   MIT                     https://github.com/OpenNMT/CTranslate2
+  PyAV(av)                    BSD-3-Clause(註 1)     https://github.com/PyAV-Org/PyAV
+  huggingface_hub               Apache-2.0              https://github.com/huggingface/huggingface_hub
+  NumPy                         BSD-3-Clause            https://numpy.org/
+  opencc-python-reimplemented   Apache-2.0              https://github.com/yichen0831/opencc-python
+  Silero VAD(faster-whisper 內含) MIT                https://github.com/snakers4/silero-vad
+  yt-dlp(含 yt-dlp-ejs)       Unlicense(註 2)        https://github.com/yt-dlp/yt-dlp
+  onnxruntime / onnxruntime-gpu MIT                     https://github.com/microsoft/onnxruntime
+  nvidia-cublas-cu12、          NVIDIA 專有授權(註 3)  https://pypi.org/project/nvidia-cublas-cu12/
+  nvidia-cudnn-cu12 等                                  https://pypi.org/project/nvidia-cudnn-cu12/
+  (以及上述套件的相依套件)
+
+  註 1:PyPI 上的 PyAV 預先編譯版本內含 FFmpeg 函式庫,FFmpeg 依編譯選項
+        適用 LGPL 或 GPL。詳見 PyAV 與 FFmpeg(https://ffmpeg.org/legal.html)。
+  註 2:yt-dlp 本體為 Unlicense(公眾領域);其附屬元件的授權見 yt-dlp 專案。
+  註 3:NVIDIA CUDA / cuDNN 執行函式庫依 NVIDIA 的授權條款提供,
+        由使用者從 PyPI 安裝,本程式不散布。
+
+B-2. 下載的執行檔
+
+  元件                  用途                         授權           來源
+  --------------------  ---------------------------  -------------  -------------------------------------------
+  yt-dlp(yt-dlp.exe)   加入網址、從留言找歌單       Unlicense      https://github.com/yt-dlp/yt-dlp/releases
+  deno                  YouTube 解簽章(JS 執行環境) MIT            https://github.com/denoland/deno/releases
+  llama.cpp             本機 AI(llama-server)       MIT            https://github.com/ggml-org/llama.cpp/releases
+                        (CUDA 版附 NVIDIA CUDA 執行函式庫,依 NVIDIA 授權)
+  speech.cpp            Haas-JA 辨識引擎             MIT            https://github.com/nyosegawa/speech.cpp/releases
+  CrispASR              Cohere Transcribe 辨識引擎   MIT            https://github.com/CrispStrobe/CrispASR/releases
+  Python(winget 安裝) 執行環境                     PSF-2.0        https://www.python.org/
+
+  下載時會核對官方公布的 SHA-256(該專案有提供時)。
+
+
+=====================================================================
+C. 執行時由使用者下載的模型(不隨本程式散布)
+=====================================================================
+
+模型權重是各作者的著作,授權各自不同,有些模型限制商業用途。
+下表是 2026-12-22 查到的授權,實際以各模型頁面公布的為準;
+使用者自行選用的其他模型(自訂模型、本機 AI 的 .gguf)請自行確認授權。
+
+  模型                                   授權          來源
+  -------------------------------------  ------------  ----------------------------------------------------
+  Whisper(tiny ~ large-v3、turbo)     MIT           https://github.com/openai/whisper
+    faster-whisper 轉換版                MIT           https://huggingface.co/Systran
+    large-v3-turbo 轉換版                MIT           https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo
+  kotoba-whisper-v2.0                    Apache-2.0    https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0
+    faster-whisper 轉換版(實際下載)    MIT           https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-faster
+  Haas-ja-v1.0 / v1.5                    Apache-2.0    https://huggingface.co/third-intelligence
+    speech.cpp 用 GGUF                   Apache-2.0    (由 speech.cpp 自動下載,見 speech.cpp docs/models.md)
+  Cohere Transcribe 2 / 2 Nano           Apache-2.0    https://huggingface.co/CohereLabs
+    CrispASR 用 GGUF(cstr/*)          Apache-2.0    https://huggingface.co/cstr
+  Kim_Vocal_2(人聲分離)               未明確標示    https://github.com/TRvlvr/model_repo
+                                         (Ultimate Vocal Remover 社群的 MDX-Net 人聲分離模型。原作者與 UVR
+                                          皆未宣告授權,UVR 的 MIT 只涵蓋其程式碼。本專案不散布此模型,
+                                          安裝時才從公開的 Release 下載;請自行判斷是否適合你的用途)
+  本機 AI 模型(Qwen、Gemma 等 .gguf)  依各模型      由使用者自行下載與選用
+
+=====================================================================
+本文件為授權資訊的整理,不構成法律意見。如有遺漏或錯誤,歡迎在
+GitHub Issues 指正。

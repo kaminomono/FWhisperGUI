@@ -1,0 +1,123 @@
+# =====================================================================
+# FWhisperGUI .gitignore
+# 原則:repo 只放「程式本身」。任何使用者資料、影音內容、字幕、歌詞、
+#       模型、金鑰、打包產物都不要放上來。
+# =====================================================================
+
+# ---------- 設定檔與個人資料(可能含 API 金鑰、cookies 路徑)----------
+settings.json
+*.settings.json
+cookies*.txt
+*.cookies
+*.netscape.txt
+.env
+.env.*
+
+# ---------- 影音檔(著作權屬原權利人,絕對不要上傳)----------
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.flv
+*.ts
+*.m4a
+*.mp3
+*.aac
+*.opus
+*.ogg
+*.flac
+*.wav
+*.part
+*.ytdl
+*.info.json
+*.description
+*.live_chat.json
+
+# ---------- 字幕與轉錄結果(含直播內容、可能含歌詞)----------
+*.srt
+*.vtt
+*.ass
+*.lrc
+*.ts.txt
+*.bi.srt
+*.orig.srt
+*.partial.srt
+*.suggest.json
+
+# ---------- AI 後製 / 整理的產物 ----------
+*.summary.json
+*.summary.md
+*.names.json
+*.aifix.json
+*.setlist.txt
+
+# ---------- 歌詞(受著作權保護)----------
+lyrics/
+歌詞/
+
+# ---------- 字典與術語表(個人資料;若要提供範例請另外放 examples/)----------
+dicts/
+*.terms
+*.games
+glossary.txt
+
+# ---------- 模型與外部執行檔(由程式從官方來源下載,不隨 repo 散布)----------
+*.gguf
+*.onnx
+*.bin
+*.safetensors
+*.pt
+*.pth
+models/
+tools/
+llama.cpp/
+speech.cpp/
+crispasr/
+yt-dlp
+yt-dlp.exe
+deno
+deno.exe
+ffmpeg.exe
+ffprobe.exe
+
+# ---------- 打包與建置產物(exe 請放在 GitHub Releases)----------
+*.exe
+*.spec
+build/
+dist/
+.buildvenv/
+.buildtmp/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---------- 執行時暫存與紀錄 ----------
+*.log
+*.tmp
+*.download
+*.new
+aiwork/
+undo/
+update/
+pause.flag
+pending.json
+model_catalog.json
+models_remote.json
+bench/
+*.html.report
+
+# ---------- 測試用素材 ----------
+tests/fixtures/media/
+samples/
+
+# ---------- 系統 / 編輯器 ----------
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+
+# ---------- 舊版本備份(要保留歷史請用 git 本身,不要另存一份)----------
+歷史版本/

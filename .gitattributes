@@ -1,0 +1,6 @@
+* text=auto
+*.py text eol=lf
+# build_exe.bat 是 Big5(CP950)+ CRLF,不可轉換編碼或換行
+*.bat -text
+# 第三方授權原文,保持原樣
+licenses/* -text
