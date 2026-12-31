@@ -213,6 +213,7 @@ B-1. 透過 pip 安裝到 %LOCALAPPDATA%\FWhisperGUI\venv(「安裝 / 修復環�
   huggingface_hub               Apache-2.0              https://github.com/huggingface/huggingface_hub
   NumPy                         BSD-3-Clause            https://numpy.org/
   opencc-python-reimplemented   Apache-2.0              https://github.com/yichen0831/opencc-python
+  janome(日文讀音)            Apache-2.0(註 4)      https://github.com/mocobeta/janome
   Silero VAD(faster-whisper 內含) MIT                https://github.com/snakers4/silero-vad
   yt-dlp(含 yt-dlp-ejs)       Unlicense(註 2)        https://github.com/yt-dlp/yt-dlp
   onnxruntime / onnxruntime-gpu MIT                     https://github.com/microsoft/onnxruntime
@@ -225,6 +226,8 @@ B-1. 透過 pip 安裝到 %LOCALAPPDATA%\FWhisperGUI\venv(「安裝 / 修復環�
   註 2:yt-dlp 本體為 Unlicense(公眾領域);其附屬元件的授權見 yt-dlp 專案。
   註 3:NVIDIA CUDA / cuDNN 執行函式庫依 NVIDIA 的授權條款提供,
         由使用者從 PyPI 安裝,本程式不散布。
+  註 4:Copyright (C) 2015-2025, Tomoko Uchida。內含 MeCab-IPADIC 字典,
+        字典的授權見該專案的 NOTICE.txt。AI 校正第一次需要日文讀音時自動安裝。
 
 B-2. 下載的執行檔
 
@@ -246,7 +249,7 @@ C. 執行時由使用者下載的模型(不隨本程式散布)
 =====================================================================
 
 模型權重是各作者的著作,授權各自不同,有些模型限制商業用途。
-下表是 2026-12-22 查到的授權,實際以各模型頁面公布的為準;
+下表是 2026-12-22 至 2027-01-01 查到的授權,實際以各模型頁面公布的為準;
 使用者自行選用的其他模型(自訂模型、本機 AI 的 .gguf)請自行確認授權。
 
   模型                                   授權          來源
@@ -264,6 +267,9 @@ C. 執行時由使用者下載的模型(不隨本程式散布)
                                          (Ultimate Vocal Remover 社群的 MDX-Net 人聲分離模型。原作者與 UVR
                                           皆未宣告授權,UVR 的 MIT 只涵蓋其程式碼。本專案不散布此模型,
                                           安裝時才從公開的 Release 下載;請自行判斷是否適合你的用途)
+  WeSpeaker ResNet34-LM(說話者聲紋)  CC BY 4.0     https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM
+                                         (WeSpeaker 團隊,以 VoxCeleb 訓練;使用「說話者」功能時從
+                                          https://github.com/k2-fsa/sherpa-onnx/releases 下載未修改的 ONNX 版)
   本機 AI 模型(Qwen、Gemma 等 .gguf)  依各模型      由使用者自行下載與選用
 
 =====================================================================

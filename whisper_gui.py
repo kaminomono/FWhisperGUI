@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # faster-whisper 通用圖形化介面 v3 (Windows)
-import os, sys, json, subprocess, threading, queue, ctypes, shutil, glob, webbrowser, re, difflib, time
+import os, sys, json, subprocess, threading, queue, ctypes, shutil, glob, webbrowser, re, difflib, time, html, pathlib
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -2825,8 +2825,9 @@ def fix_file(path, rules):
 
 
 def sync_siblings(srt_path, segs):
-    """校對存檔後,同步更新同名的 TXT / TXT+時間戳 / VTT / JSON"""
+    """校對存檔後,同步更新同名的 TXT / TXT+時間戳 / VTT / JSON,以及標註說話者的 .spk.srt"""
     base, done = sub_base(srt_path), []
+    if os.path.exists(base + ".spk.srt"): done += write_spk_files(srt_path, segs, spk_bi_on())
     p = base + ".txt"
     if os.path.exists(p):
         write_text(p, "\n".join(flat(s["text"]) for s in segs)); done.append(p)
@@ -3816,6 +3817,9 @@ class ProofWindow(tk.Toplevel):
         ttk.Button(bar, text="↷ 重做", width=7, command=self.redo).pack(side="left", padx=(2, 4))
         self.sync = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text="同步更新同名 TXT/VTT/JSON", variable=self.sync).pack(side="left", padx=6)
+        self.btn_bi, self.edited = ttk.Button(bar, text="更新雙語字幕", command=self.bi_update), False  # 雙語字幕是舊的時候才顯示
+        Tip(self.btn_bi, "字幕存檔後,雙語字幕(.bi.srt)還是舊的內容。\n按這裡只重翻原文改過(或上次沒翻好)的句子,其他譯文與手動改過的譯文都保留;\n"
+                         "要換語言或全部重翻,請用主視窗的「對既有字幕執行...」")
 
         bar = ttk.Frame(self); bar.pack(fill="x", **pad)
         ttk.Button(bar, text="套用目前字典", command=self.apply_cur_dict).pack(side="left")
@@ -3826,6 +3830,10 @@ class ProofWindow(tk.Toplevel):
                          "主視窗批次產生的建議也會在這裡列出")
         b = ttk.Button(bar, text="補歌詞...", command=lambda: self.lyrics_open()); b.pack(side="left")
         Tip(b, "歌回:把歌詞逐句對齊到唱歌的時段,逐首確認後採用(Ctrl+Z 可復原);\n歌單來自「整理」(歌回),也可以自己新增")
+        b = ttk.Button(bar, text="說話者...", command=self.speakers_open); b.pack(side="left", padx=4)
+        Tip(b, "多人連動:確認成員、依聲音標出誰在說話、整理暱稱與聽錯的寫法")
+        self.btn_voice = ttk.Button(bar, text="加入聲音樣本...", command=self.voice_add)  # 單人直播才顯示
+        Tip(self.btn_voice, "單人直播:把這場的聲音存成這位主播的聲音樣本,之後多人連動就能自動標出他說的話(試聽確認後才會存)")
         ttk.Button(bar, text="選擇媒體檔", command=self.pick_media).pack(side="right")
         self.media_lbl = ttk.Label(bar, text=""); self.media_lbl.pack(side="right", padx=6)
 
@@ -3844,8 +3852,8 @@ class ProofWindow(tk.Toplevel):
         low = ttk.Frame(self); low.pack(side="bottom", fill="x", **pad)
 
         fr = ttk.Frame(self); fr.pack(fill="both", expand=True, **pad)
-        self.tree = ttk.Treeview(fr, columns=("no", "start", "end", "text"), show="headings", selectmode="browse", height=4)
-        for c, t, w in (("no", "#", 55), ("start", "開始", 95), ("end", "結束", 95), ("text", "文字", 760)):
+        self.tree = ttk.Treeview(fr, columns=("no", "start", "end", "spk", "text"), show="headings", selectmode="browse", height=4)
+        for c, t, w in (("no", "#", 55), ("start", "開始", 95), ("end", "結束", 95), ("spk", "說話者", 90), ("text", "文字", 670)):
             self.tree.heading(c, text=t); self.tree.column(c, width=px(w), stretch=(c == "text"), anchor="w")
         self.tree.tag_configure("edited", background="#fff3c4")
         self.tree.tag_configure("ai", background="#ece2ff")  # 有 AI 校正建議的段落
@@ -3861,6 +3869,12 @@ class ProofWindow(tk.Toplevel):
         ttk.Button(row, text="修改加入字典 (Ctrl+D)", command=self.add_dict_from_edit).pack(side="left")
         ttk.Button(row, text="游標處分割 (Ctrl+Enter)", command=self.split_here).pack(side="left", padx=4)
         ttk.Button(row, text="與下一段合併 (Ctrl+M)", command=self.merge_next).pack(side="left")
+        # 多人連動:這一段是誰說的(Alt+1~9 = 第幾位成員,Alt+0 = 不標註)
+        self.spk_fr = ttk.Frame(row); self.spk_win = None
+        ttk.Label(self.spk_fr, text="說話者").pack(side="left")
+        self.spk_cb = ttk.Combobox(self.spk_fr, state="readonly", width=12); self.spk_cb.pack(side="left", padx=(3, 0))
+        self.spk_cb.bind("<<ComboboxSelected>>", lambda e: self.spk_set(self.spk_cb.current()))
+        Tip(self.spk_cb, "這一段是誰說的;不確定就選「(不標註)」。快捷鍵:Alt+1~9 = 第幾位成員,Alt+0 = 不標註")
         # 用其他模型重新辨識這一段(聽錯的地方不用整檔重轉)
         self.btn_reasr = ttk.Button(row, text="重新辨識 (Ctrl+R)", command=self.reasr)
         self.btn_reasr.pack(side="left", padx=(12, 2))
@@ -3943,6 +3957,8 @@ class ProofWindow(tk.Toplevel):
         self.edit.bind("<Control-Return>", lambda e: (self.split_here(), "break")[1])
         self.edit.bind("<Control-m>", lambda e: (self.merge_next(), "break")[1])
         # 快捷鍵:綁在視窗與編輯框上,一律回傳 "break" 讓同一個按鍵只觸發一次
+        for k in range(10):
+            for w in (self, self.edit): w.bind(f"<Alt-Key-{k}>", lambda e, k=k: (self.spk_set(k), "break")[1])
         for seq, fn in (("<Control-z>", self.undo), ("<Control-y>", self.redo), ("<Control-Z>", self.redo),
                         ("<F5>", self.play), ("<F6>", self.pause_toggle), ("<Escape>", self.stop_sound),
                         ("<F7>", lambda: self.set_from_pos("start")), ("<F8>", lambda: self.set_from_pos("end")),
@@ -3960,6 +3976,10 @@ class ProofWindow(tk.Toplevel):
         self.path, self.segs, self.cur, self.dirty, self.orig = path, segs, None, False, {}
         self.undo_stack, self.redo_stack = [], []  # 換檔後復原紀錄重新開始
         self.has_words = attach_words(segs, sub_base(path) + ".json")  # 有逐字時間時分割更準
+        if self.spk_win and self.spk_win.winfo_exists(): self.spk_win.close()
+        d = load_spk(path); self.spk_names = d["members"]; self.spk_changed = False
+        for s, (n, m) in zip(segs, spk_map(segs, d["segs"])): s["spk"], s["spk_m"] = n, m
+        self.spk_ui()
         self.tree.delete(*self.tree.get_children())
         for i, s in enumerate(segs):
             self.tree.insert("", "end", iid=str(i), values=self.row(i))
@@ -3969,6 +3989,8 @@ class ProofWindow(tk.Toplevel):
         self.status.config(text=f"共 {len(segs)} 段" + ("(部分字幕,轉錄未完成)" if path.lower().endswith(".partial.srt") else ""))
         if segs: self.select(0, play=False)
         self.ai_load()
+        self.edited = False
+        self.bi_refresh()
 
     # ---------- 斷句 / 分割 / 合併 ----------
     def rebuild_tree(self, select=None):
@@ -4038,8 +4060,8 @@ class ProofWindow(tk.Toplevel):
         orig_text = self.orig.get(i, s["text"])
         le, rs, b = split_time(s, text, p)
         le = min(max(le, s["start"]), s["end"]); rs = min(max(rs, le), s["end"])
-        L = dict(start=s["start"], end=le, text=text[:p].strip())
-        R = dict(start=rs, end=s["end"], text=text[p:].strip())
+        L = dict(start=s["start"], end=le, text=text[:p].strip(), spk=s.get("spk", ""), spk_m=s.get("spk_m", False))
+        R = dict(start=rs, end=s["end"], text=text[p:].strip(), spk=s.get("spk", ""), spk_m=s.get("spk_m", False))
         if s.get("words"):
             if b is None: b = sum(1 for w in s["words"] if (w[0] + w[1]) / 2 < le)
             L["words"], R["words"] = s["words"][:b], s["words"][b:]
@@ -4055,6 +4077,8 @@ class ProofWindow(tk.Toplevel):
         if i is None or i + 1 >= len(self.segs): return
         a, b = self.segs[i], self.segs[i + 1]
         m = dict(start=a["start"], end=b["end"], text=join_text(flat(a["text"]), flat(b["text"])))
+        m["spk"] = a.get("spk", "") if a.get("spk") == b.get("spk") else ""  # 兩段不同人:合併後不標註
+        m["spk_m"] = bool(a.get("spk_m") and b.get("spk_m"))
         if a.get("words") or b.get("words"): m["words"] = (a.get("words") or []) + (b.get("words") or [])
         self.record(i, i + 2, [m], f"合併第 {i + 1}、{i + 2} 段")
         self.orig.setdefault(i, a["text"])
@@ -4079,7 +4103,7 @@ class ProofWindow(tk.Toplevel):
 
     def row(self, i):
         s = self.segs[i]
-        return (i + 1, fmt_ts(s["start"])[:-1], fmt_ts(s["end"])[:-1], s["text"].replace("\n", NL))
+        return (i + 1, fmt_ts(s["start"])[:-1], fmt_ts(s["end"])[:-1], self.spk_short(s.get("spk")), s["text"].replace("\n", NL))
 
     def on_drop(self, paths):
         # 拖入 SRT → 開啟該字幕;拖入影音檔 → 設為播放來源
@@ -4097,6 +4121,7 @@ class ProofWindow(tk.Toplevel):
         self.media = m
         self.media_lbl.config(text=f"媒體: {os.path.basename(m)}" if m else "媒體: 未找到(無法播放)")
         if self.path: self.update_title()
+        self.voice_ui()
 
     def pick_media(self):
         f = filedialog.askopenfilename(parent=self, initialdir=os.path.dirname(self.path or ""),
@@ -4114,13 +4139,35 @@ class ProofWindow(tk.Toplevel):
         if not self.path: return
         try:
             write_text(self.path, srt_text(self.segs))
-            extra = sync_siblings(self.path, self.segs) if self.sync.get() else []
+            extra = self.spk_save()
+            extra += [x for x in (sync_siblings(self.path, self.segs) if self.sync.get() else []) if x not in extra]
+            if extra: self.rebuild_tree(self.cur)
         except Exception as e:
             return messagebox.showerror("錯誤", f"儲存失敗: {e}", parent=self)
-        self.dirty = False
+        self.dirty, self.edited = False, True
         self.ai_persist()
+        old = self.bi_refresh()
         self.status.config(text="已儲存" + (f",同步更新 {len(extra)} 個檔案" if extra else "")
-                                + "(存檔後仍可用 Ctrl+Z 復原,復原後再存一次即可)")
+                                + (f";雙語字幕是舊的({old[1]}),校對完可按「更新雙語字幕」" if old
+                                   else "(存檔後仍可用 Ctrl+Z 復原,復原後再存一次即可)"))
+
+    def bi_refresh(self):
+        """雙語字幕是舊的時候顯示「更新雙語字幕」按鈕"""
+        old = bi_stale(self.path) if self.path else None
+        if old:
+            self.btn_bi.config(text="更新雙語字幕" + (f" ({old[0]})" if old[0] else ""))
+            self.btn_bi.pack(side="left", padx=6)
+        else: self.btn_bi.pack_forget()
+        return old
+
+    def bi_update(self):
+        self.commit()
+        if self.dirty: self.save()
+        if self.dirty or not self.path: return False
+        if self.app.proc is not None and self.app.proc.poll() is None:
+            messagebox.showinfo("提示", "正在轉錄,請等轉錄結束後再更新雙語字幕", parent=self); return False
+        self.app.run_ai_job([self.path], dict(fix="off", tr=True, summary=False, tr_keep=True, src=self.media or ""), "更新雙語字幕")
+        return True
 
     def confirm_discard(self):
         self.commit()
@@ -4132,16 +4179,22 @@ class ProofWindow(tk.Toplevel):
 
     def on_close(self):
         if not self.confirm_discard(): return
+        old = bi_stale(self.path) if self.edited and self.path else None
+        busy = (self.app.proc is not None and self.app.proc.poll() is None) or (self.app.ai_thread and self.app.ai_thread.is_alive())
+        if old and not busy and messagebox.askyesno("更新雙語字幕", f"雙語字幕還是舊的({old[1]}),現在更新嗎?\n\n"
+                                                    + (f"只重翻改過的 {old[0]} 句,其他譯文保留。" if old[0] else "只更新時間與段落,原本的譯文保留。"), parent=self):
+            self.bi_update()
         self.stop_sound()
         for p in (self.clip_proc, self.asr_proc):
             kill_tree(p)  # 重新辨識可能啟動了擴充引擎的辨識服務
         self.app.ai_idle()
+        if self.ai_win and self.ai_win.winfo_exists(): self.ai_win.close()
         self.destroy()
 
     # ---------- AI 校正建議 ----------
     def ai_load(self):
         self.ai_items, self.ai_meta = [], {}
-        if self.ai_win and self.ai_win.winfo_exists(): self.ai_win.destroy()
+        if self.ai_win and self.ai_win.winfo_exists(): self.ai_win.close()
         try:
             d = json.load(open(aifix_path(self.path), encoding="utf-8"))
             self.ai_items, self.ai_meta = list(d.get("items", [])), d
@@ -4223,15 +4276,21 @@ class ProofWindow(tk.Toplevel):
         c = dict(self.app.ai_set)
         self.ai_busy = True; self.btn_ai.config(state="disabled")
         texts, starts, olds = [flat(s["text"]) for s in self.segs], [s["start"] for s in self.segs], [s["text"] for s in self.segs]
-        names = known_names(self.app.cur_dict_path())
+        if not self.app.dict_check([self.path], self):
+            self.ai_busy = False; self.btn_ai.config(state="normal"); return
+        col = collab_info([self.path], c, self.media)
+        if not col["on"]:  # 單人直播:主播和提到的人的名字也不能被改掉
+            hm = host_member([self.path], self.media)[0]
+            if hm: col = dict(col, members=[hm, *mentioned(self.segs, hm)])
+        names = list(dict.fromkeys([w for m in col["members"] for w in [m["name"], m["short"]] + m["nick"]] + known_names(self.app.cur_dict_path())))
         self.status.config(text=f"AI 校正中(共 {len(texts)} 段,{AI(c).label()})...")
         log = lambda t: self.after(0, lambda: self.winfo_exists() and self.status.config(text=t))
 
         def work():
             try:
                 ai = AI(c, log)
-                fx = ai_fix(ai, texts, names, progress=lambda k, n: log(f"AI 校正中 {k}/{n} 批..."))
-                items = [dict(start=starts[f["i"]], old=olds[f["i"]], new=f["new"], unsure=f["unsure"]) for f in fx]
+                fx = ai_fix(ai, texts, names, progress=lambda k, n: log(f"AI 校正中 {k}/{n} 批..."), members=col["members"])
+                items = [dict(start=starts[f["i"]], old=olds[f["i"]], new=f["new"], unsure=f["unsure"], why=f.get("why", "")) for f in fx]
                 meta = dict(model=ai.label(), created=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
                 err = None
             except Exception as e:
@@ -4250,6 +4309,95 @@ class ProofWindow(tk.Toplevel):
         if not n: return self.status.config(text="AI 沒有找到需要修正的地方")
         self.status.config(text=f"AI 提出 {sum(1 for x in items if x['new'])} 條建議、{sum(1 for x in items if not x['new'])} 句可疑")
         self.ai_win = AiFixWindow(self)
+
+    # ---------- 說話者(多人連動) ----------
+    def spk_short(self, n):
+        return self.spk_lib.get(n) or member_short(n) if n else ""
+
+    def spk_ui(self):
+        """有成員名單時才顯示說話者欄與選單"""
+        self.spk_lib = {m["name"]: m["short"] for m in load_members()}
+        self.tree.config(displaycolumns=("no", "start", "end", "spk", "text") if self.spk_names else ("no", "start", "end", "text"))
+        self.spk_cb.config(values=["(不標註)"] + [self.spk_short(n) for n in self.spk_names])
+        if self.spk_names: self.spk_fr.pack(side="right", padx=(8, 0))
+        else: self.spk_fr.pack_forget()
+        self.voice_ui()
+
+    def voice_ui(self):
+        """單人直播(不是多人連動)才顯示「加入聲音樣本...」"""
+        if self.spk_names or not self.path or collab_info([self.path], self.app.ai_set, self.media)["on"]: self.btn_voice.pack_forget()
+        else: self.btn_voice.pack(side="left", before=self.media_lbl)  # 檔名太長時縮短檔名,不擠掉按鈕
+
+    def voice_add(self):
+        """單人直播:用這份字幕的時段取樣,預設是標題 / 頻道看得出來的主播"""
+        if not self.media: return self.status.config(text="找不到影音檔,請先按「選擇媒體檔」")
+        head = gnorm(" ".join(sum((stream_meta([self.path], self.media)[k] for k in ("titles", "channels")), [])))
+        name = next((m["name"] for m in load_members() if gnorm(m["name"]) in head), "") or host_from([self.path], self.media)[0]
+        VoiceAddWindow(self, self.app, name, [self.media], [dict(s) for s in self.segs],
+                       lambda n, k: self.winfo_exists() and self.status.config(text=f"已加入「{n}」的聲音樣本(成員表可以查看)"))
+
+    def spk_show(self):
+        n = self.segs[self.cur].get("spk") if self.cur is not None and self.cur < len(self.segs) else ""
+        if self.spk_names: self.spk_cb.current(self.spk_names.index(n) + 1 if n in self.spk_names else 0)
+
+    def spk_set(self, k):
+        if self.cur is None or not 0 <= k <= len(self.spk_names) or not self.spk_names: return
+        self.commit()
+        i, n = self.cur, self.spk_names[k - 1] if k else ""
+        if self.segs[i].get("spk") == n and self.segs[i].get("spk_m"): return
+        self.record(i, i + 1, [dict(self.segs[i], spk=n, spk_m=True)], f"第 {i + 1} 段的說話者"); self.spk_changed = True
+        self.tree.item(str(i), values=self.row(i)); self.spk_show()
+        self.status.config(text=f"第 {i + 1} 段的說話者:{self.spk_short(n) or '不標註'}")
+
+    def spk_reload(self):
+        """成員名單改了:更新欄位與選單"""
+        self.spk_names = load_spk(self.path)["members"]
+        for s in self.segs:
+            if s.get("spk") and s["spk"] not in self.spk_names: s["spk"], s["spk_m"] = "", False
+        cur = self.cur; self.commit(); self.spk_ui(); self.rebuild_tree(cur)
+
+    def spk_rename(self, old, new):
+        """成員改名:目前字幕的標記、名單與字幕檔上的標註一起換"""
+        if old and old != new:
+            for st in [self.segs] + [u[k] for u in self.undo_stack + self.redo_stack for k in ("old", "new")]:
+                for s in st:
+                    if s.get("spk") == old: s["spk"] = new
+            d = load_spk(self.path)
+            if d["members"]: save_spk(self.path, d)  # 讀的時候已經換成新名字
+        if load_spk(self.path)["members"]: self.spk_reload()
+        if any(e.get("n") for e in load_spk(self.path)["segs"]) and not self.dirty: write_spk_files(self.path, self.segs, spk_bi_on())
+
+    def spk_apply(self, es):
+        """整份標記(可以復原)"""
+        self.commit(); cur = self.cur
+        self.record(0, len(self.segs), [dict(s, spk=e["n"], spk_m=bool(e.get("m"))) for s, e in zip(self.segs, es)], "標記說話者")
+        self.spk_changed = True; self.rebuild_tree(cur)
+
+    def fix_heard_all(self, members):
+        self.commit(); cur, new = self.cur, [dict(s) for s in self.segs]
+        n = fix_heard(new, members)
+        if n:
+            for i, (a, b) in enumerate(zip(self.segs, new)):
+                if a["text"] != b["text"]: self.orig.setdefault(i, a["text"])
+            self.record(0, len(self.segs), new, "修正聽錯的名字"); self.rebuild_tree(cur)
+        return n
+
+    def spk_save(self):
+        """存檔時寫回標記;分割、合併、重新斷句後沒有標記的段落,依時間從原本的標記補上"""
+        if not self.spk_names: return []
+        d = load_spk(self.path)
+        for s, (n, m) in zip(self.segs, spk_map(self.segs, d["segs"])):
+            if "spk" not in s: s["spk"], s["spk_m"] = n, m
+        save_spk(self.path, dict(d, members=self.spk_names, segs=[dict(s=s["start"], e=s["end"], n=s.get("spk") or "", **({"m": True} if s.get("spk_m") else {}))
+                                                                 for s in self.segs]))
+        self.spk_changed = False
+        return write_spk_files(self.path, self.segs, spk_bi_on())
+
+    def speakers_open(self, tab=0):
+        if not self.path: return
+        if self.spk_win and self.spk_win.winfo_exists():
+            self.spk_win.nb.select(tab); return self.spk_win.lift()
+        self.commit(); self.spk_win = SpeakerWindow(self, tab)
 
     # ---------- 歌詞補回字幕 ----------
     def lyrics_open(self, songs=None):
@@ -4387,7 +4535,7 @@ class ProofWindow(tk.Toplevel):
         self.commit()
         self.cur = i
         self.edit.delete(0, "end"); self.edit.insert(0, self.segs[i]["text"].replace("\n", NL))
-        self.show_times()
+        self.show_times(); self.spk_show()
         if self.autoplay.get() if play is None else play:
             self.play()
         else:
@@ -5651,7 +5799,8 @@ class BenchWindow(tk.Toplevel):
 
 # ---------- AI 後製:校正、翻譯、整理(校正與翻譯移植自 live-caption 的 background.js) ----------
 # 只用標準函式庫(urllib),打包成 exe 不需要額外套件;在 GUI 的背景執行緒執行
-import urllib.request, urllib.parse, urllib.error, shlex, datetime, hashlib, unicodedata
+import array, base64, math, operator
+import urllib.request, urllib.parse, urllib.error, http.client, shlex, datetime, hashlib, unicodedata
 
 AI_TL = [("繁體中文(台灣)", "zh-TW"), ("簡體中文", "zh-CN"), ("日文", "ja"), ("英文", "en"), ("韓文", "ko")]
 TL_NAME = {"zh-TW": "台灣繁體中文", "zh-CN": "簡體中文", "ja": "日文", "en": "英文", "ko": "韓文"}
@@ -5672,13 +5821,23 @@ AI_DEFAULTS = dict(
     gemini_key="", gemini_model="", tr_engine="ai", deepl_key="", tl="zh-TW", tr_style="", chunk=1500, timeout=300,
     fix="off", tr=False, summary=False, sum_tl="zh-TW",
     # 整理:提示詞預設 / 詳細程度 / 版面 / 補充要求 / 自訂提示詞;整理可另外指定模型
-    sum_preset="auto", sum_detail="standard", sum_layout="full", sum_extra="",
+    sum_preset="auto", sum_detail="standard", sum_layout="full", sum_visual=True, sum_extra="",
     sum_p_map="", sum_p_overview="", sum_p_themes="", sum_gguf="", sum_model="",
-    sum_type="auto", type_kw="", lyrics_dir="")
+    sum_type="auto", type_kw="", lyrics_dir="",
+    # 多人連動:自動 / 開啟 / 關閉;雙語字幕要不要標註說話者
+    collab="auto", spk_bi=True)
 
 
 class AIError(Exception):
-    pass
+    conn = False   # 連線中斷(可以重新連線再試)
+    fmt = False    # AI 有回覆,但格式不正確
+    trunc = False  # 回覆太長被截斷
+
+
+def ai_err(msg, **kw):
+    e = AIError(msg)
+    for k, v in kw.items(): setattr(e, k, v)
+    return e
 
 
 def http_json(url, body=None, headers=None, timeout=60):
@@ -5699,9 +5858,11 @@ def http_json(url, body=None, headers=None, timeout=60):
         err = AIError(f"HTTP {e.code}:{(msg or txt)[:200]}"); err.status = e.code; err.body = str(msg or txt)
         raise err
     except urllib.error.URLError as e:
-        raise AIError(f"無法連線 {urllib.parse.urlsplit(url).netloc}({e.reason})")
+        raise ai_err(f"無法連線 {urllib.parse.urlsplit(url).netloc}({e.reason})", conn=not isinstance(e.reason, TimeoutError))
     except TimeoutError:
         raise AIError(f"逾時({timeout} 秒沒有回應)")
+    except (OSError, http.client.HTTPException) as e:  # 等回覆時連線被切斷(WinError 10054 等)
+        raise ai_err(f"與 {urllib.parse.urlsplit(url).netloc} 的連線中斷({e or type(e).__name__})", conn=True)
     try:
         return json.loads(txt)
     except ValueError:
@@ -5862,6 +6023,17 @@ class LlamaRunner:
                     log(f"本機 AI 已就緒({time.time() - t0:.0f} 秒)"); return
             raise AIError(f"等了 {wait} 秒本機 AI 仍未就緒" + (f":{self.tail()}" if mode == "builtin" else ",請查看最小化的視窗"))
 
+    def recover(self, c, log=print, cancel=None):
+        """連線中斷後:伺服器還在就直接用,已經結束就重新啟動(由設定的方式啟動)"""
+        time.sleep(1.5)
+        if self.proc is not None and self.health(c) == "down":
+            if c.get("llama_start") == "builtin":
+                log("llama-server 已停止回應:" + self.tail())
+                try: shutil.copy2(LLAMA_LOG, LLAMA_LOG + ".crash.txt")  # 重新啟動會覆蓋 llama.log,先留一份查原因
+                except OSError: pass
+            self.stop()
+        self.ensure(c, log, cancel)
+
     def start(self, c, mode, log):
         if mode == "cmd":
             cmd = (c.get("llama_cmd") or "").strip()
@@ -5902,6 +6074,9 @@ class LlamaRunner:
 LLAMA = LlamaRunner()  # 全程式共用一個;閒置一段時間後由主視窗關閉
 
 
+RETRY_NOTE = "\n注意:上一次的回覆格式不正確。請直接輸出指定格式的 JSON,不要照抄參考資料,也不要輸出其他內容。"
+
+
 class AI:
     """依設定呼叫本機 llama-server 或雲端 API(OpenAI 相容 / Claude / Gemini)"""
 
@@ -5936,7 +6111,21 @@ class AI:
         if not n: return default
         return max(800, min(default, int((n - max_tokens - 700) * 0.85)))
 
-    def chat(self, system, user, temperature=0.2, max_tokens=2000, schema=None):
+    def chat(self, system, user, **kw):
+        """送出一次請求;連線中斷時重新連線(本機 AI 已結束就重新啟動)再試,最多 2 次"""
+        for k in range(3):
+            try:
+                return self._chat(system, user, **kw)
+            except AIError as e:
+                if self.cancel and self.cancel.is_set(): raise AIError("已停止")
+                if not e.conn or k == 2: raise
+                self.log(f"  {e},重新連線後再試({k + 1}/2)...")
+                if self.p == "llama":
+                    self.ready, self._ctx = False, None
+                    LLAMA.recover(self.c, self.log, self.cancel)
+                else: time.sleep(3)
+
+    def _chat(self, system, user, temperature=0.2, max_tokens=2000, schema=None):
         wait_pause(self.pause, self.cancel, self.log)
         if self.cancel and self.cancel.is_set(): raise AIError("已停止")
         self.last_finish = ""
@@ -6005,15 +6194,16 @@ class AI:
             return "".join(p.get("text", "") for p in (((j.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []))
         raise AIError(f"未知的 AI 來源:{self.p}")
 
-    def chat_json(self, system, user, check, **kw):
+    def chat_json(self, system, user, check, tries=2, **kw):
         # 中斷續行:同樣的請求上次已經成功過就直接沿用
         ck = self.cache and AICache.key(self.label(), self.p, self.c.get("llama_model") or self.c.get(self.p + "_model") or "", system, user)
         if ck:
             o = self.cache.get(ck)
             if isinstance(o, dict) and check(o): return o
         last = None
-        for _ in range(2):  # 格式不對重試一次
-            raw = self.chat(system, user, **kw)
+        for k in range(tries):  # 格式不對重試:提醒格式、提高隨機性,不要送一模一樣的內容(會得到一樣的錯誤)
+            if k: kw = dict(kw, temperature=min(kw.get("temperature", 0.2) + 0.4, 1.0))
+            raw = self.chat(system + (RETRY_NOTE if k else ""), user, **kw)
             o = parse_json_loose(raw)
             if isinstance(o, dict) and check(o):
                 if ck: self.cache.put(ck, o)
@@ -6022,8 +6212,8 @@ class AI:
             ai_debug(self.label(), self.last_finish, system, user, raw)
             if self.last_finish in ("length", "max_tokens", "MAX_TOKENS"):
                 # 被截斷:同樣的內容重試也一樣會被截斷
-                raise AIError("AI 的回覆太長被截斷(context 或輸出長度不夠),原始回覆記錄在 ai_debug.log")
-        raise AIError("AI 回傳的格式不正確(重試一次仍失敗,原始回覆記錄在 ai_debug.log)" + (f":{str(last)[:80]}" if last else ""))
+                raise ai_err("AI 的回覆太長被截斷(context 或輸出長度不夠),原始回覆記錄在 ai_debug.log", fmt=True, trunc=True)
+        raise ai_err("AI 回傳的格式不正確(重試仍失敗,原始回覆記錄在 ai_debug.log)" + (f":{str(last)[:80]}" if last else ""), fmt=True)
 
 
 def chunk_lines(lines, limit, max_n=60):
@@ -6071,6 +6261,8 @@ def load_glossary(path=GLOSSARY_PATH):
 FIX_SYS = ("你是直播字幕的校對員。輸入是語音辨識(Whisper)的結果,每行開頭是編號,可能有同音字、錯誤漢字、人名寫錯等錯誤。\n"
            "只修正明顯的辨識錯誤(依上下文與已知專有名詞判斷),保持原語言與原意,不要潤飾、不要增刪內容、不要翻譯、不要改標點風格;沒把握就保持原樣。\n"
            "不要改全形 / 半形(例如 ? 改成 ？、數字改全形)、不要在數字或英文前後加空格、不要加減標點;只有這類差異的行不要列出。\n"
+           "人名、暱稱、作品名、歌名、品牌等專有名詞不要改,除非已知專有名詞裡有讀音相同的寫法;看不懂的片假名多半是專有名詞,照抄。\n"
+           "修正後的讀音要跟原本很接近(聽錯的字讀音會像),不要換成意思通順但讀音不同的詞。\n"
            "句子讀起來不合理、很可能聽錯但不知道怎麼改時,unsure 設為 true、fix 照抄原文。\n"
            "只列出需要修正或 unsure 的行,不用修正的行不要列。\n"
            '只輸出 JSON:{"fixes":[{"n":編號,"fix":"修正後的整行","unsure":false}]}')
@@ -6079,8 +6271,133 @@ FIX_SCHEMA = {"type": "object", "required": ["fixes"], "properties": {"fixes": {
     "properties": {"n": {"type": "integer"}, "fix": {"type": "string"}, "unsure": {"type": "boolean"}}}}}}
 
 
-def ai_fix(ai, texts, names, progress=None):
-    """AI 校正:回傳 [{"i": 段落索引, "old", "new", "unsure"}];new 為空表示只是可疑、沒有建議寫法"""
+def name_swap(old, new, names, members=()):
+    """校正有沒有把人名換掉:回傳 "drop"(甲成員改成乙成員)/ "swap"(冒出讀音不像的專有名詞)/ "" """
+    a, b = gnorm(old), gnorm(new)
+    if members:
+        who = lambda t: {m["name"] for m in members if any(gnorm(w) in t for w in member_words(m))}
+        x, y = who(a), who(b)
+        if x - y and y - x: return "drop"
+    for n in names:
+        g = gnorm(n)
+        if len(g) < 2 or g not in b or g in a: continue
+        p, src = b.index(g), ""
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if j2 > p and j1 < p + len(g) or op == "delete" and p <= j1 <= p + len(g): src += a[i1:i2]
+        if difflib.SequenceMatcher(None, to_kata(src), to_kata(g), autojunk=False).ratio() < 0.5: return "swap"
+    return ""
+
+
+# 在 venv 執行:日文斷詞與讀音(janome,純 Python,內含字典);回傳每句的 [詞, 讀音, 詞性, 詞性細類]
+READ_CODE = r'''
+import sys, json
+try: from janome.tokenizer import Tokenizer
+except ImportError: sys.stdout.write("null"); sys.exit(0)
+t = Tokenizer()
+out = [[[x.surface, "" if x.reading == "*" else x.reading] + x.part_of_speech.split(",")[:2] for x in t.tokenize(s)] for s in json.load(sys.stdin)]
+sys.stdout.write(json.dumps(out, ensure_ascii=False))
+'''
+READ_STATE = {"bad": False}  # 這次執行裝不起來就不再試
+
+
+def readings(texts, log=print):
+    """日文讀音(在 venv 執行 janome,第一次使用時自動安裝,約 20MB);不能用時回傳 None"""
+    if not texts: return []
+    if READ_STATE["bad"] or not os.path.exists(VENV_PY): return None
+    p = os.path.join(APP_DIR, "reading.py")
+
+    def run():
+        r = subprocess.run([VENV_PY, p], input=json.dumps(list(texts)), capture_output=True, text=True, encoding="utf-8",
+                           timeout=300, env=clean_env(), creationflags=NOWIN)
+        return json.loads(r.stdout)
+    try:
+        write_text(p, READ_CODE)
+        out = run()
+        if out is None:
+            log("安裝日文讀音字典 janome(約 20MB,只要一次)...")
+            subprocess.run([VENV_PY, "-m", "pip", "install", "--disable-pip-version-check", "janome"], capture_output=True,
+                           timeout=300, env=clean_env(), creationflags=NOWIN)
+            out = run()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        out = None
+    if isinstance(out, list) and len(out) == len(texts): return out
+    READ_STATE["bad"] = True
+    log("日文讀音字典沒有裝好:有漢字的校正一律只列為建議")
+    return None
+
+
+FIX_SIM = 0.8  # 修改前後的讀音至少要這麼像才自動套用
+HONOR = r"(?:ちゃん|さん|くん|さま|様|君|先輩|たん|氏)"
+
+
+def _toks(t, tk):
+    """[(開始, 結束, 讀音, 是不是專有名詞)];沒有讀音字典時片假名連在一起、其他一個字一個"""
+    out, p = [], 0
+    if tk and "".join(x[0] for x in tk) == t:
+        for w, r, a, b in tk:
+            kana = re.fullmatch(r"[\u3041-\u3096\u30a1-\u30fc]+", w)
+            out.append((p, p + len(w), r or (to_kata(w) if kana or not re.search(r"[\u3400-\u9fff]", w) else None), b == "固有名詞")); p += len(w)
+        return out
+    for m in re.finditer(r"[\u30a1-\u30fc]+|.", t, re.S):
+        w = m.group(0)
+        out.append((m.start(), m.end(), None if re.search(r"[\u3400-\u9fff\u3005]", w) else to_kata(w), False))
+    return out
+
+
+def fix_judge(old, new, words=(), tk_old=None, tk_new=None):
+    """這個校正能不能自動套用:可以回傳空字串,不行回傳原因(讀音相近、沒有動到人名與專有名詞才可以)"""
+    nums = lambda t: re.findall(r"\d+", unicodedata.normalize("NFKC", t))
+    if nums(old) != nums(new): return "數字不同"
+    A, B = _toks(old, tk_old), _toks(new, tk_new)
+    ea, eb = {a for a, *_ in A} | {len(old)}, {a for a, *_ in B} | {len(new)}
+    ed = [list(x[1:]) for x in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if x[0] != "equal"]
+    # 每一處修改擴大到完整的詞(兩邊的前後文一樣,所以同時往外擴)
+    k = 0
+    while k < len(ed):
+        e = ed[k]
+        lo = (ed[k - 1][1], ed[k - 1][3]) if k else (0, 0)
+        n = 0
+        while e[0] > lo[0] and e[2] > lo[1] and (e[0] not in ea or e[2] not in eb or n == 0 and (e[0] == e[1] or e[2] == e[3])): e[0] -= 1; e[2] -= 1; n += 1
+        hi = (ed[k + 1][0], ed[k + 1][2]) if k + 1 < len(ed) else (len(old), len(new))
+        while e[1] < hi[0] and e[3] < hi[1] and (e[1] not in ea or e[3] not in eb): e[1] += 1; e[3] += 1
+        if k and e[0] <= ed[k - 1][1] and e[0]: ed[k - 1][1], ed[k - 1][3] = e[1], e[3]; ed.pop(k); k -= 1; continue
+        k += 1
+    span = lambda T, a, b: [x for x in T if x[0] < b and x[1] > a]
+    why, exact = "", True
+    for a1, a2, b1, b2 in ed:
+        ta, tb = span(A, a1, a2), span(B, b1, b2)
+        sa, sb = old[a1:a2], new[b1:b2]
+        ra = None if any(x[2] is None for x in ta) else "".join(x[2] for x in ta)
+        rb = None if any(x[2] is None for x in tb) else "".join(x[2] for x in tb)
+        same = ra is not None and ra == rb and ra != ""
+        exact &= same
+        if same and not re.search(r"[\u3400-\u9fff\u3005]", sa + sb): continue  # 只是平假名 / 片假名的寫法不同
+        if re.match(HONOR, old[a2:]) or re.match(HONOR, new[b2:]): why = why or ("" if same and any(gnorm(w) == gnorm(sb) for w in words) else "可能是人名")
+        elif any(x[3] for x in ta + tb) or re.search(r"[\u30a1-\u30fa\u30fc]{3,}", sa) or re.search(r"[\u30a1-\u30fa\u30fc]{3,}", sb):
+            if not (same and any(gnorm(w) in gnorm(sb) for w in words)): why = why or "動到專有名詞"
+        if why: continue
+        if ra is None or rb is None: why = "沒辦法確認讀音"
+        elif difflib.SequenceMatcher(None, ra, rb, autojunk=False).ratio() < FIX_SIM: why = f"讀音不像({ra or '—'}→{rb or '—'})"
+    a, b = gnorm(old), gnorm(new)
+    if {w for w in words if len(w) >= 2 and gnorm(w) in a} != {w for w in words if len(w) >= 2 and gnorm(w) in b} and not exact: return "動到人名或已知的專有名詞"
+    return why
+
+
+def fix_gate(fx, words, log=print):
+    """幫每一條校正判斷能不能自動套用,結果放在 why(空白 = 有把握)"""
+    todo = [f for f in fx if f["new"]]
+    rd = readings([f["old"] for f in todo] + [f["new"] for f in todo], log) if todo else None
+    for k, f in enumerate(todo):
+        f["why"] = "AI 自己也不確定" if f["unsure"] and not f.get("swap") else "讀音不像已知的專有名詞" if f.get("swap") else \
+            fix_judge(f["old"], f["new"], words, rd[k] if rd else None, rd[len(todo) + k] if rd else None)
+    for f in fx:
+        if not f["new"]: f["why"] = "可能聽錯,沒有建議寫法"
+    return fx
+
+
+def ai_fix(ai, texts, names, progress=None, members=()):
+    """AI 校正:回傳 [{"i": 段落索引, "old", "new", "unsure", "swap", "why"}];new 為空表示只是可疑、沒有建議寫法;
+    swap = 出現讀音不像的專有名詞(可能用錯字典);why = 不能自動套用的原因(空白 = 讀音相近,也沒有動到人名與專有名詞)"""
     out = []
     chunks = chunk_lines(texts, int(ai.c.get("chunk") or 1500))
     for k, (st, lines) in enumerate(chunks):
@@ -6100,9 +6417,11 @@ def ai_fix(ai, texts, names, progress=None):
             unsure = x.get("unsure") is True
             if new == old or (new and same_text(old, new)): new = ""
             if new and not fix_ok(old, new): new, unsure = "", True  # 想大改:當成可疑,不給建議
-            if new or unsure: out.append(dict(i=st + n, old=old, new=new, unsure=unsure))
+            sw = name_swap(old, new, names, members) if new else ""
+            if sw == "drop": new, unsure = "", True
+            if new or unsure: out.append(dict(i=st + n, old=old, new=new, unsure=unsure or bool(sw), swap=sw == "swap"))
     if progress: progress(len(chunks), len(chunks))
-    return out
+    return fix_gate(out, list(dict.fromkeys(list(names) + [w for m in members for w in member_words(m)])), getattr(ai, "log", None) or print)
 
 
 KANA_RE = re.compile(r"[\u3040-\u30ff]")
@@ -6132,7 +6451,18 @@ def untranslated(t, src, tl):
     return k >= 2 and k >= len(re.sub(r"[\W_]", "", t)) * 0.45
 
 
-TR_SCHEMA = {"type": "object", "required": ["tr"], "properties": {"tr": {"type": "array", "items": {"type": "string"}}}}
+def tr_schema(n):
+    # 每一行一個鍵、全部必填:本機模型只能剛好輸出 n 行,也不會把兩行併成一行而整批錯位
+    ks = [str(i + 1) for i in range(n)]
+    return {"type": "object", "required": ks, "additionalProperties": False, "properties": {k: {"type": "string"} for k in ks}}
+
+
+def tr_list(o, n):
+    """AI 的翻譯回覆 → n 行譯文;行數不對時回傳 None({"tr":[...]} 的寫法也接受)"""
+    v = o.get("tr", o)
+    if isinstance(v, dict): v = [v[str(i + 1)] for i in range(n)] if all(str(i + 1) in v for i in range(n)) else None
+    return v if isinstance(v, list) and len(v) == n and all(isinstance(x, str) for x in v) else None
+
 
 
 def drop_prev_echo(t, prevs):
@@ -6151,45 +6481,78 @@ def ctx_lines(text, n=3):
     return 0 if k <= 6 else min(n, 1) if k <= 15 else n
 
 
-def ai_translate(ai, texts, tl, glossary, names, style="", progress=None):
-    """AI 翻譯:一次送一批編號過的句子,回傳同樣行數的譯文;行數對不上時拆成一半重試
-    glossary:術語 [{"src","dst"}](舊的 (原文, 譯名) 也可以)"""
+def member_terms(members, glossary):
+    """成員的名字與暱稱照原文寫(ポタチ → ポタチ),不要音譯;術語表已經指定譯名的照術語表"""
+    have = {gnorm(g["src"]) for g in glossary}
+    ws = dict.fromkeys(w for m in members for w in [m["name"], m["short"]] + host_aliases(m["name"]) + m["nick"] if len(w) >= 2)
+    out = [dict(src=w, dst=w) for w in ws if gnorm(w) not in have]
+    return out + [dict(src=a, dst=b or m["short"]) for m in members for a, b in m["wrong"].items() if len(a) >= 2 and gnorm(a) not in have]
+
+
+def ai_translate(ai, texts, tl, glossary, names, style="", progress=None, keep=None):
+    """AI 翻譯:一次送一批編號過的句子,回傳同樣行數的譯文;格式不對時換問法重試,再拆成一半,
+    只剩一句還是不行就留空、繼續翻後面的
+    glossary:術語 [{"src","dst"}](舊的 (原文, 譯名) 也可以)
+    keep:已有的譯文(跟 texts 一樣長),有值的不重翻,只當作前後文"""
     tln = TL_NAME.get(tl, tl)
     glossary = [g if isinstance(g, dict) else dict(src=g[0], dst=g[1]) for g in glossary]
     sys_ = (f"你是直播字幕的翻譯員。把每一行翻譯成自然、口語的{tln},行數與順序必須跟輸入完全相同,"
             "不要合併或拆開行、不要解釋、不要加引號。人名與專有名詞前後一致。\n"
             + (f"翻譯風格補充:{style}\n" if style else "")
-            + '只輸出 JSON:{"tr":["第1行譯文","第2行譯文"]}')
+            + '只輸出 JSON,鍵是行號、值是那一行的譯文:{"1":"第1行譯文","2":"第2行譯文"}')
     strict_note = (f"\n注意:上一次的輸出有很多行沒有翻譯(照抄原文)或加了【】等標記。每一行都必須翻譯成{tln},"
                    "只輸出譯文本身,不要加任何標記、編號或原文。")
-    res = [""] * len(texts)
+    plain_note = "\n注意:上一次的回覆格式不正確。只要輸出下面這幾行的譯文,不要輸出其他內容。"
+    res = [t or "" for t in keep] if keep else [""] * len(texts)
+    todo = [i for i, t in enumerate(res) if not t]
+    names = [dict(src=n) for n in names]
+    stat = dict(fail=0, row=0)  # 翻不出來的句數、連續翻不出來的句數
 
-    def ask(st, lines, strict):
-        u = ""
-        hit = hit_terms("\n".join(lines), glossary)[:30]
+    def ask(st, lines, mode=""):
+        """mode:"" 一般 / strict 提醒不要照抄原文 / plain 不附專有名詞與前文(避免模型把參考資料當成要翻的內容)"""
+        u, text = "", "\n".join(lines)
+        hit = hit_terms(text, glossary)[:30]
         if hit: u += "【譯名對照,請照用】\n" + "\n".join(f"{t['src']} → {t['dst']}" for t in hit) + "\n"
-        if names: u += "【已知專有名詞】" + "、".join(names) + "\n"
-        n = ctx_lines(lines[0]) if st else 0
+        nm = [] if mode == "plain" else [t["src"] for t in hit_terms(text, names)[:30]]  # 只附這幾行有出現的
+        if nm: u += "【這幾行裡的專有名詞(僅供參考,不要輸出這份清單)】" + "、".join(nm) + "\n"
+        n = ctx_lines(lines[0]) if st and mode != "plain" else 0
         if n: u += "【前文(僅供參考,不要翻譯)】\n" + "\n".join(texts[max(0, st - n):st]) + "\n"
         u += f"【請翻譯這 {len(lines)} 行】\n" + "\n".join(f"{j + 1}. {t}" for j, t in enumerate(lines))
-        o = ai.chat_json(sys_ + (strict_note if strict else ""), u,
-                         lambda o: isinstance(o.get("tr"), list) and len(o["tr"]) == len(lines),
-                         temperature=0.3, max_tokens=max(800, sum(len(t) for t in lines) * 4), schema=TR_SCHEMA)
-        out = [clean_tr(t, s) for t, s in zip(o["tr"], lines)]
-        return out, [j for j, (t, s) in enumerate(zip(out, lines)) if untranslated(t, s, tl)]
+        o = ai.chat_json(sys_ + dict(strict=strict_note, plain=plain_note).get(mode, ""), u,
+                         lambda o: tr_list(o, len(lines)) is not None, tries=1, temperature=0.7 if mode == "plain" else 0.3,
+                         max_tokens=max(800, sum(len(t) * 4 + 8 for t in lines)), schema=tr_schema(len(lines)))
+        out = [clean_tr(t, s) for t, s in zip(tr_list(o, len(lines)), lines)]
+        # 譯文只是一個原文沒有的專有名詞、或列出好幾個:把參考資料抄過來了
+        echo = lambda t, s: any(t == x and x not in s for x in nm) or sum(1 for x in nm if x in t and x not in s) >= 2
+        return out, [j for j, (t, s) in enumerate(zip(out, lines)) if untranslated(t, s, tl) or echo(t, s)]
+
+    def ask2(st, lines):
+        try:
+            return ask(st, lines)
+        except AIError as e:
+            if not e.fmt or (e.trunc and len(lines) > 1) or (ai.cancel and ai.cancel.is_set()): raise
+        return ask(st, lines, "plain")
 
     def run(st, lines, depth=0):
         many = lambda bad: len(bad) > max(1, len(lines) // 5)
         try:
-            out, bad = ask(st, lines, False)
+            out, bad = ask2(st, lines)
             if many(bad):  # 很多行沒翻到:加強提醒重試一次
-                out2, bad2 = ask(st, lines, True)
-                if len(bad2) < len(bad): out, bad = out2, bad2
-        except AIError:
-            if len(lines) > 1 and depth < 4 and not (ai.cancel and ai.cancel.is_set()):
+                try:
+                    out2, bad2 = ask(st, lines, "strict")
+                    if len(bad2) < len(bad): out, bad = out2, bad2
+                except AIError as e:
+                    if not e.fmt: raise
+        except AIError as e:
+            if e.conn or (ai.cancel and ai.cancel.is_set()): raise
+            if len(lines) > 1 and (e.fmt or depth < 4):
                 h = len(lines) // 2
                 run(st, lines[:h], depth + 1); run(st + h, lines[h:], depth + 1); return
-            raise
+            if not e.fmt: raise
+            stat["fail"] += 1; stat["row"] += 1  # 只剩一句還是不行:留空,繼續翻後面的
+            if stat["row"] >= 10: raise AIError("連續 10 句都沒有得到正確格式的回覆,先停下來(可能是模型不適合或 llama-server 狀態異常):" + str(e))
+            return
+        stat["row"] = 0
         if many(bad) and len(lines) > 1 and depth < 2:  # 還是很多沒翻到:拆小一點再試
             h = len(lines) // 2
             run(st, lines[:h], depth + 1); run(st + h, lines[h:], depth + 1); return
@@ -6198,10 +6561,24 @@ def ai_translate(ai, texts, tl, glossary, names, style="", progress=None):
             prev = [res[st + j - 2] if st + j >= 2 else "", res[st + j - 1] if st + j >= 1 else ""]
             res[st + j] = drop_prev_echo(t, prev)
 
-    chunks = chunk_lines(texts, int(ai.c.get("chunk") or 1500), 40)
+    chunks, i = [], 0
+    while i < len(todo):  # 連續要翻的句子為一組,再依字數分批
+        j = i
+        while j + 1 < len(todo) and todo[j + 1] == todo[j] + 1: j += 1
+        a = todo[i]
+        chunks += [(a + st, lines) for st, lines in chunk_lines(texts[a:todo[j] + 1], int(ai.c.get("chunk") or 1500), 40)]
+        i = j + 1
     for k, (st, lines) in enumerate(chunks):
         if progress: progress(k, len(chunks))
         run(st, lines)
+    if tl.startswith("zh"):  # 譯文混進韓文、英文等其他語言:單獨重翻那幾句
+        for i in [i for i in todo if res[i] and leaks(res[i], texts[i])][:40]:
+            try: out, bad = ask(i, [texts[i]], "plain")
+            except AIError as e:
+                if not e.fmt: raise
+                continue
+            if not bad and not leaks(out[0], texts[i]): res[i] = out[0]
+    if todo and stat["fail"] == len(todo): raise ai_err("AI 沒有翻出任何一句(原始回覆記錄在 ai_debug.log)", fmt=True)
     if progress: progress(len(chunks), len(chunks))
     return res
 
@@ -6277,10 +6654,1319 @@ def deepl_translate(texts, tl, key, cancel=None, progress=None, pause=None):
     return res
 
 
-def bilingual_srt(segs, trs):
-    # 雙語字幕:上行原文(多行接成一行)、下行譯文
-    return "".join(f"{i}\n{fmt_ts(s['start'])} --> {fmt_ts(s['end'])}\n{flat(s['text'])}" + (f"\n{t}" if t else "") + "\n\n"
-                   for i, (s, t) in enumerate(zip(segs, trs), 1))
+def bilingual_srt(segs, trs, labels=None):
+    # 雙語字幕:上行原文(多行接成一行,多人連動時前面標註說話者)、下行譯文
+    return "".join(f"{i}\n{fmt_ts(s['start'])} --> {fmt_ts(s['end'])}\n{label_text(flat(s['text']), n)}" + (f"\n{t}" if t else "") + "\n\n"
+                   for i, (s, t, n) in enumerate(zip(segs, trs, labels or [""] * len(segs)), 1))
+
+
+def bi_match(segs, bi, names=()):
+    """雙語字幕裡還能沿用的譯文(原文沒改的句子),跟 segs 一樣長;原文改過或新增的是 None。names:說話者標註用的名字(比對時去掉)"""
+    a = [flat(strip_label(x["text"].split("\n")[0], names)) for x in bi]
+    b = [flat(s["text"]) for s in segs]
+    tr = ["\n".join(x["text"].split("\n")[1:]) for x in bi]
+    if a == b: return tr
+    out = [None] * len(b)
+    for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
+        out[m.b:m.b + m.size] = tr[m.a:m.a + m.size]
+    return out
+
+
+SPK_BI = {"on": True}  # 雙語字幕要不要標註說話者(跟著主視窗的設定)
+
+
+def spk_bi_on():
+    return SPK_BI["on"]
+
+
+def bi_stale(srt):
+    """校對後雙語字幕是不是舊的:沒有雙語字幕或內容一致 → None;否則回傳 (要重翻的句數, 說明)"""
+    p = sub_base(srt) + ".bi.srt"
+    if srt.lower().endswith((".bi.srt", ".orig.srt", ".partial.srt", ".spk.srt")) or not os.path.exists(p): return None
+    try: segs, bi = parse_srt(srt), parse_srt(p)
+    except (OSError, ValueError): return None
+    n = sum(1 for t in bi_match(segs, bi, label_names(srt)) if t is None)
+    if n: return n, f"{n} 句的原文改過"
+    key = lambda x: [(fmt_ts(s["start"]), fmt_ts(s["end"])) for s in x]
+    return (0, "時間或段落改過") if key(segs) != key(bi) else None
+
+
+# ---- 多人連動:成員表、說話者標記(聲紋) ----
+SPK_CODE = r'''
+# 在 venv 執行:把每段字幕的聲音算成聲紋向量,再依相似程度分群;算過的存在快取,字幕小改時只補算新的段落
+import sys, json, os, base64
+import numpy as np
+SR = 16000
+
+
+def mel_bank(n=80, nfft=512, lo=20.0):
+    mel = lambda f: 1127.0 * np.log(1.0 + f / 700.0)
+    a, b = mel(lo), mel(SR / 2)
+    d, fm = (b - a) / (n + 1), mel(np.arange(nfft // 2) * SR / nfft)
+    out = np.zeros((n, nfft // 2 + 1), np.float32)
+    for i in range(n):
+        l, c, r = a + i * d, a + (i + 1) * d, a + (i + 2) * d
+        out[i, :nfft // 2] = np.maximum(0, np.minimum((fm - l) / (c - l), (r - fm) / (r - c)))
+    return out
+
+
+BANK, WIN = mel_bank(), np.hamming(400).astype(np.float32)
+
+
+def fbank(x):
+    """80 維 log-mel(與 Kaldi 相同的算法,聲紋模型就是用這種特徵訓練的),再減掉整段平均"""
+    n = 1 + (len(x) - 400) // 160
+    if n < 25: return None  # 太短(不到 0.3 秒)的聲音不算
+    fr = np.lib.stride_tricks.as_strided(x, (n, 400), (x.strides[0] * 160, x.strides[0])).astype(np.float32)
+    fr = fr - fr.mean(1, keepdims=True)
+    fr = np.concatenate([fr[:, :1] * 0.03, fr[:, 1:] - 0.97 * fr[:, :-1]], 1) * WIN
+    p = np.abs(np.fft.rfft(fr, 512)) ** 2
+    f = np.log(np.maximum(p @ BANK.T, 1.1920929e-07)).astype(np.float32)
+    return f - f.mean(0)
+
+
+def load_audio(path):
+    import av
+    buf = bytearray()
+    with av.open(path) as c:
+        rs = av.AudioResampler(format="s16", layout="mono", rate=SR)
+        for fr in c.decode(c.streams.audio[0]):
+            fr.pts = None
+            for o in rs.resample(fr): buf += o.to_ndarray().tobytes()
+        for o in rs.resample(None): buf += o.to_ndarray().tobytes()
+    return np.frombuffer(bytes(buf), np.int16)
+
+
+def enc(v):
+    v = v / max(float(np.linalg.norm(v)), 1e-9)
+    return base64.b64encode(np.round(v * 127 / max(float(np.abs(v).max()), 1e-9)).astype(np.int8).tobytes()).decode()
+
+
+def dec(s):
+    v = np.frombuffer(base64.b64decode(s), np.int8).astype(np.float32)
+    return v / max(float(np.linalg.norm(v)), 1e-9)
+
+
+def kmeans(E, k):
+    best = None
+    for seed in range(20):
+        r = np.random.default_rng(seed); C = [E[r.integers(len(E))]]
+        for _ in range(k - 1):
+            p = np.clip(1 - (E @ np.array(C).T).max(1), 1e-6, None) ** 2
+            C.append(E[r.choice(len(E), p=p / p.sum())])
+        C = np.array(C)
+        for _ in range(40):
+            l = (E @ C.T).argmax(1)
+            N = np.array([E[l == j].sum(0) if (l == j).any() else C[j] for j in range(k)])
+            N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)
+            if np.allclose(C, N): break
+            C = N
+        s = float((E @ C.T).max(1).sum())
+        if best is None or s > best[0]: best = (s, C, l)
+    return best[1], best[2]
+
+
+def spans(path, ps):
+    """只解碼需要的時段(長直播不用整場讀完);回傳 [(開始, float32 聲音)]"""
+    import av
+    out = []
+    with av.open(path) as c:
+        st = c.streams.audio[0]
+        for a, b in ps:
+            c.seek(int(max(a - 1, 0) / st.time_base), stream=st)
+            rs, buf, first = av.AudioResampler(format="s16", layout="mono", rate=SR), bytearray(), None
+            for fr in c.decode(st):
+                if fr.time is None or fr.time + fr.samples / fr.sample_rate < a: continue
+                if fr.time > b: break
+                if first is None: first = fr.time
+                fr.pts = None
+                for o in rs.resample(fr): buf += o.to_ndarray().tobytes()
+            for o in rs.resample(None): buf += o.to_ndarray().tobytes()
+            k = int(max(a - (first if first is not None else a), 0) * SR)
+            out.append((max(a, first if first is not None else a), np.frombuffer(bytes(buf), np.int16)[k:k + int((b - a) * SR)]))
+    return out
+
+
+def speech(x):
+    """有人說話的時段 [(開始, 結束)](秒)"""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    return [(t["start"] / SR, t["end"] / SR) for t in get_speech_timestamps(x.astype(np.float32) / 32768, vad_options=VadOptions(min_silence_duration_ms=300, speech_pad_ms=50))]
+
+
+def even(xs, n):
+    return xs if len(xs) <= n else [xs[int(i * len(xs) / n)] for i in range(n)]
+
+
+def cut(ts):  # 說話的時段切成 2~4 秒的片段
+    out = []
+    for a, b in ts:
+        k = max(1, int(np.ceil((b - a) / 4)))
+        if (b - a) / k >= 1.8: out += [(a + (b - a) * i / k, a + (b - a) * (i + 1) / k) for i in range(k)]
+    return out
+
+
+def voice_file(path, segs, emb):
+    """單人音檔:平均取樣約 90 個片段,依聲音分組(最大的一組就是主要說話的人)"""
+    import av
+    got = []
+    if segs:  # 有字幕:直接用字幕的時段
+        ps = [((a + b) / 2 - min(b - a, 4) / 2, (a + b) / 2 + min(b - a, 4) / 2) for a, b in even([s for s in segs if 2 <= s[1] - s[0] <= 15], 90)]
+        got = [(a, a + len(x) / SR, x) for a, x in spans(path, ps)]
+    if len(got) < 12:
+        with av.open(path) as c: dur = float(c.duration or 0) / 1e6
+        if dur > 900:
+            got = []
+            for a, x in spans(path, [(dur * (0.03 + 0.94 * i / 45), dur * (0.03 + 0.94 * i / 45) + 14) for i in range(45)]):
+                got += [(a + p, a + q, x[int(p * SR):int(q * SR)]) for p, q in even(cut(speech(x)), 2)]
+        else:
+            x = load_audio(path)
+            got = [(p, q, x[int(p * SR):int(q * SR)]) for p, q in even(cut(speech(x)), 90)]
+    cl = [(a, b, v) for a, b, v in ((a, b, emb(x)) for a, b, x in got) if v is not None]
+    if len(cl) < 4: raise ValueError("說話的片段太少(至少要有 10 秒左右清楚的說話聲)")
+    E = np.array([dec(v) for _, _, v in cl])
+    S, G = E @ E.T, [[i] for i in range(len(E))]
+    M = S.copy(); np.fill_diagonal(M, -1)
+    while len(G) > 1:  # 平均相似度夠高的合成同一組(同一人約 0.6,不同人約 0.4)
+        i, j = divmod(int(M.argmax()), len(M))
+        if M[i, j] < 0.5: break
+        i, j = min(i, j), max(i, j)
+        w = (M[i] * len(G[i]) + M[j] * len(G[j])) / (len(G[i]) + len(G[j]))
+        G[i] += G[j]; del G[j]
+        M[i], M[:, i] = w, w; M[i, i] = -1
+        M = np.delete(np.delete(M, j, 0), j, 1)
+    big = sorted((g for g in G if len(g) >= 3), key=len, reverse=True)[:3]
+    if not big: raise ValueError("每個片段的聲音都不一樣,找不到主要說話的人")
+    cen = lambda g: (lambda c: c / np.linalg.norm(c))(E[g].mean(0))
+    C = np.array([cen(g) for g in big]); sim = E @ C.T
+    lab = np.where(sim.max(1) >= 0.55, sim.argmax(1), -1)
+    out = []
+    for j in range(len(big)):
+        g = np.flatnonzero(lab == j)
+        if len(g) < 3: continue
+        c = cen(g); s = E[g] @ c
+        best = [int(g[k]) for k in np.argsort(-s)[:max(8, len(g) // 2)]]  # 代表片段:最像的一半裡,平均散布在整場
+        out.append(dict(c=enc(c), n=len(g), r=round(len(g) / len(E), 3), clips=[[round(cl[k][0], 2), round(cl[k][1], 2)] for k in sorted(even(best, 8))]))
+    if not out: raise ValueError("找不到主要說話的人")
+    return dict(n=len(E), groups=sorted(out, key=lambda x: -x["n"]))
+
+
+def voice(job):
+    import onnxruntime as ort
+    say = lambda **k: print(json.dumps(k, ensure_ascii=False), flush=True)
+    o = ort.SessionOptions(); o.intra_op_num_threads = max(1, min(6, (os.cpu_count() or 4) // 2))
+    ss = ort.InferenceSession(job["model"], o, providers=["CPUExecutionProvider"])
+    def emb(x):
+        if len(x) < SR or float(np.abs(x.astype(np.float32)).mean()) < 20: return None
+        f = fbank(x)
+        return None if f is None else enc(ss.run(None, {"feats": f[None]})[0][0])
+    res = []
+    for i, f in enumerate(job["files"], 1):
+        say(log=f"分析聲音 {i} / {len(job['files'])}:{os.path.basename(f['media'])}")
+        try: res.append(voice_file(f["media"], f.get("segs"), emb))
+        except Exception as e:
+            t = str(e) if type(e) is ValueError else "這個檔案沒有聲音" if isinstance(e, IndexError) else "讀不到這個檔案的聲音"
+            res.append(dict(err=t))
+    json.dump(res, open(job["out"], "w", encoding="utf-8"))
+    say(ok=True)
+
+
+def main(job):
+    say = lambda **k: print(json.dumps(k, ensure_ascii=False), flush=True)
+    key = lambda a, b: f"{a:.2f}-{b:.2f}"
+    try: old = json.load(open(job["out"], encoding="utf-8"))
+    except (OSError, ValueError): old = {}
+    vec = old.get("vec", {}) if old.get("sig") == job["sig"] else {}
+    todo = [s for s in job["segs"] if key(*s) not in vec]
+    if todo:
+        import onnxruntime as ort
+        say(log="讀取聲音...")
+        x = load_audio(job["media"])
+        o = ort.SessionOptions(); o.intra_op_num_threads = max(1, min(6, (os.cpu_count() or 4) // 2))
+        ss = ort.InferenceSession(job["model"], o, providers=["CPUExecutionProvider"])
+        def emb(a, b):
+            c = x[int(a * SR):int(b * SR)]
+            if len(c) < 800 or float(np.abs(c.astype(np.float32)).mean()) < 20: return None  # 幾乎沒聲音
+            f = fbank(c)
+            return None if f is None else enc(ss.run(None, {"feats": f[None]})[0][0])
+        last = -1
+        for i, (a, b) in enumerate(todo):
+            v, w = emb(a, b), []
+            if v and b - a >= 3:  # 長的段落再切成約 2 秒一塊:看是不是不只一個人在說話
+                n = max(2, round((b - a) / 2)); h = (b - a) / n
+                w = [z for z in (emb(a + j * h, a + (j + 1) * h) for j in range(n)) if z]
+            vec[key(a, b)] = [v, w]
+            pc = (i + 1) * 100 // len(todo)
+            if pc // 10 != last: last = pc // 10; say(log=f"計算聲紋 {pc}%")
+    use = [s for s in job["segs"] if s[1] - s[0] >= 2.5 and vec[key(*s)][0]]
+    cl = {}
+    if len(use) >= job["k"] * 3:
+        E = np.array([dec(vec[key(*s)][0]) for s in use])
+        C, l = kmeans(E, job["k"]); sim = (E @ C.T).max(1)
+        cl = {"c": [enc(c) for c in C], "l": [[a, b, int(j), round(float(z), 3)] for (a, b), j, z in zip(use, l, sim)]}
+    keep = {key(*s): vec[key(*s)] for s in job["segs"]}
+    tmp = job["out"] + ".tmp"
+    json.dump(dict(sig=job["sig"], k=job["k"], vec=keep, cl=cl), open(tmp, "w", encoding="utf-8"))
+    os.replace(tmp, job["out"])
+    say(ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        job_ = json.load(open(sys.argv[1], encoding="utf-8"))
+        (voice if job_.get("voice") else main)(job_)
+    except Exception as e:
+        print(json.dumps({"err": f"{type(e).__name__}: {e}"}, ensure_ascii=False), flush=True); sys.exit(1)
+'''
+
+# 在 venv 執行:把混進繁體中文裡的簡體句子轉成繁體(OpenCC);成員名字、含假名的引號內容不動
+TRAD_CODE = r'''
+import sys, json, re
+from opencc import OpenCC
+d = json.load(sys.stdin)
+full, st, ts = OpenCC("s2twp"), OpenCC("s2t"), OpenCC("t2s")
+# 繁體文章也會用到的字(后、里、台、干...)不能當成簡體的證據
+BOTH = set("后里台干了吃只面系制向周致表准克斗范征托于云出谷郁松回胡卷扎冲并佣仆几丑借冬千叶吁咸困复征御恤愿才折采旋曲朱漓舍蒙霉余游岳占志秋家杰杠栗梁升")
+memo = {}
+def simp(c):
+    if c not in memo: memo[c] = "\u4e00" <= c <= "\u9fff" and c not in BOTH and st.convert(c) != c and ts.convert(c) == c
+    return memo[c]
+KEEP = sorted((k for k in d.get("keep", []) if k), key=len, reverse=True)
+QUOTE = r"[\u300c\u300e\uff08(][^\u300c\u300d\u300e\u300f\uff08\uff09()]*[\u3040-\u30ff][^\u300c\u300d\u300e\u300f\uff08\uff09()]*[\u300d\u300f\uff09)]"
+PAT = re.compile("(" + "|".join([re.escape(k) for k in KEEP] + [QUOTE]) + ")")
+def usual(a, b):  # OpenCC 會把 岩、台、污、秘 換成不常用的字(巖、臺、汙、祕);原文沒有這些字就換回來
+    for x, y in ("巖岩", "臺台", "汙污", "祕秘"):
+        if x not in a: b = b.replace(x, y)
+    return b
+def conv(t):
+    out = []
+    for s in re.split(r"(?<=[\u3002\uff01\uff1f!?\n])", t):
+        rest = PAT.sub("", s)
+        ja = len(re.findall(r"[\u3041-\u3096]", rest))
+        if ja >= 4 and ja >= len(rest) * 0.2: out.append(s); continue  # 日文句子不轉(企画、学校 是日文漢字)
+        if any(simp(c) for c in rest):
+            s = "".join(p if i % 2 else usual(p, full.convert(p)) for i, p in enumerate(PAT.split(s)))
+        out.append(s)
+    return "".join(out)
+sys.stdout.write(json.dumps([conv(t) for t in d["texts"]], ensure_ascii=False))
+'''
+
+SPK_MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
+                 "wespeaker_en_voxceleb_resnet34_LM.onnx")  # WeSpeaker ResNet34-LM(CC BY 4.0),約 26MB
+SPK_MODEL_SHA = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
+SPK_MODEL = os.path.join(FW_DIR, "models", "wespeaker_resnet34_LM.onnx")
+SPK_CACHE_DIR = os.path.join(APP_DIR, "spkcache")   # 聲紋計算結果(每個影音檔一份,可以刪)
+MEMBERS_PATH = os.path.join(APP_DIR, "members.json")  # 成員表:本名、簡稱、暱稱、聽錯的寫法
+VOICES_PATH = os.path.join(APP_DIR, "voices.json")   # 成員的聲音樣本(聲紋向量,不是錄音;只存在這台電腦)
+COLLAB_ITEMS = [("自動", "auto"), ("開啟", "on"), ("關閉", "off")]
+SPK_MARGIN = 0.08   # 第一名比第二名至少要像這麼多才標註
+SPK_MIN = 0.30      # 跟最像的人也不到這個程度 → 不標註(BGM、來賓、多人一起喊)
+SPK_SEP = "\uff1a"
+
+
+def load_json(path, default):
+    try: v = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError): return default
+    return v if isinstance(v, type(default)) else default
+
+
+def member_short(name):
+    """標註用的簡稱:「紅愛しゅり」→ しゅり;「モニカ・メロディア」→ モニカ"""
+    m = re.match(r"^[\u4e00-\u9fff\u3005]+([\u3040-\u30ff\u30fc]{2,})$", name or "")
+    if m: return m.group(1)
+    p = [x for x in re.split(r"[\s\u30fb\uff65]+", name or "") if x]
+    if len(p) > 1 and len(p[0]) >= 2: return p[0]
+    t = re.sub(r"[^\w\s]+$", "", name or "")  # 最後的裝飾符號不算:よしか⁂ → よしか
+    return t if len(t) >= 2 else (name or "")
+
+
+# 在 venv 執行:讀影音檔裡的標籤(yt-dlp --embed-metadata 會寫入標題、頻道名稱、網址與概要欄)
+TAG_CODE = r'''
+import sys, json, av
+with av.open(sys.argv[1]) as c:
+    m = {}
+    for s in list(c.streams) + [c]: m.update({k.lower(): str(v) for k, v in (s.metadata or {}).items() if v})
+sys.stdout.write(json.dumps(m, ensure_ascii=False))
+'''
+TAG_MEM, TAG_SKIP = {}, {"on": False}
+
+
+def media_tags(path):
+    """影音檔的標籤:dict(title, channel, desc, id);沒有或讀不到時是空的 dict(同一個檔案只讀一次)"""
+    try: st = os.stat(path or "")
+    except (OSError, ValueError): return {}
+    if not path.lower().endswith(MEDIA_EXT): return {}
+    key, cp = f"{os.path.normcase(os.path.abspath(path))}|{st.st_size}|{int(st.st_mtime)}", os.path.join(APP_DIR, "tags.json")
+    if key not in TAG_MEM: TAG_MEM.update(load_json(cp, {}))
+    if key in TAG_MEM: return TAG_MEM[key]
+    if TAG_SKIP["on"] or not os.path.exists(VENV_PY): return {}
+    p = os.path.join(APP_DIR, "tags.py")
+    try:
+        write_text(p, TAG_CODE)
+        r = subprocess.run([VENV_PY, p, path], capture_output=True, text=True, encoding="utf-8", timeout=20, env=clean_env(), creationflags=NOWIN)
+        m = json.loads(r.stdout) if r.returncode == 0 else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    txt = "\n".join(m.get(k, "") for k in ("comment", "purl", "description", "synopsis"))
+    v = re.search(r"(?:watch\?v=|youtu\.be/|/live/|/shorts/)([A-Za-z0-9_-]{11})", txt)
+    desc = max((m.get(k, "") for k in ("description", "synopsis", "comment")), key=len)
+    # 有 YouTube 網址時,artist 才是頻道名稱(一般音樂檔的 artist 是歌手)
+    d = dict(title=m.get("title", ""), channel=(m.get("channel") or m.get("uploader") or m.get("artist", "")).strip() if v else "",
+             desc=re.sub(r"^https?://\S+\s*", "", desc)[:3000], id=v.group(1) if v else "")
+    TAG_MEM[key] = d
+    try: write_text(cp, json.dumps(dict(list(TAG_MEM.items())[-300:]), ensure_ascii=False))
+    except OSError: pass
+    return d
+
+
+def tags_of(srts, src=None):
+    """這場的影音檔標籤(沒有指定影音檔時找字幕旁邊同名的)"""
+    f = src if src and src.lower().endswith(MEDIA_EXT) else next((x for x in (find_media(p) for p in srts) if x), "")
+    return media_tags(f) if f else {}
+
+
+def load_members():
+    out = []
+    for m in load_json(MEMBERS_PATH, {}).get("members") or []:
+        if isinstance(m, dict) and str(m.get("name") or "").strip():
+            out.append(dict(name=m["name"].strip(), short=(m.get("short") or "").strip() or member_short(m["name"].strip()),
+                            nick=[str(x) for x in m.get("nick") or []],
+                            wrong={str(a): str(b or "") for a, b in (m.get("wrong") or {}).items()}))
+    return out
+
+
+def save_members(ms, **extra):
+    """extra:renames(改過的本名 → 現在的本名)、shorts(以前用過的標註名字)、hosts(頻道 → 主播本名),沒給就沿用"""
+    old = load_json(MEMBERS_PATH, {})
+    os.makedirs(APP_DIR, exist_ok=True)
+    write_text(MEMBERS_PATH, json.dumps(dict(members=ms, **{k: extra.get(k, old.get(k)) for k in ("renames", "shorts", "hosts") if extra.get(k, old.get(k))}),
+                                        ensure_ascii=False, indent=1))
+
+
+def member_renames():
+    """{以前的本名: 現在的本名}:別的字幕、摘要裡存的還是舊名字,讀的時候換掉"""
+    d = {a: b for a, b in (load_json(MEMBERS_PATH, {}).get("renames") or {}).items() if a and b}
+    def end(n, k=0): return end(d[n], k + 1) if n in d and k < 9 else n
+    return {a: end(a) for a in d if end(a) != a}
+
+
+def update_member(old, m):
+    """存一位成員;改了本名時,聲音樣本、暱稱併到新名字(新名字已經有了就合併),並記住舊名字對應到誰"""
+    ms, d = load_members(), load_json(MEMBERS_PATH, {})
+    ren, shorts = dict(d.get("renames") or {}), list(d.get("shorts") or [])
+    prev = next((x for x in ms if x["name"] == old), None)
+    if prev and prev["short"] != m["short"] and prev["short"] not in shorts: shorts.append(prev["short"])
+    ren.pop(m["name"], None)
+    if old and old != m["name"]:
+        t = next((x for x in ms if x["name"] == m["name"]), None)
+        if t:  # 併到成員表裡已經有的那一位
+            m = dict(m, short=t["short"], nick=list(dict.fromkeys(t["nick"] + m["nick"])), wrong=dict(m["wrong"], **t["wrong"]))
+        ms = [x for x in ms if x["name"] != old]; ren[old] = m["name"]
+        v = load_voices(); src = voice_src(v)
+        if old in v:
+            for d_ in (v, src): d_[m["name"]] = d_.get(m["name"], []) + d_.pop(old)
+            save_voices(v, src)
+    if any(x["name"] == m["name"] for x in ms): ms = [m if x["name"] == m["name"] else x for x in ms]
+    else: ms.append(m)
+    save_members(ms, renames=ren, shorts=shorts)
+    return m
+
+
+def rename_text(t, ren):
+    """文字裡的舊名字換成新名字(已經是新名字的不動)"""
+    if not ren or not t: return t
+    pat = "|".join(re.escape(x) for x in sorted(set(ren) | set(ren.values()), key=len, reverse=True))
+    return re.sub(pat, lambda m: ren.get(m.group(0), m.group(0)), t)
+
+
+def rename_summary(r):
+    """整理好之後才改的本名:直接換掉結果裡的舊名字,不用重跑 AI;回傳有沒有改"""
+    ren = member_renames()
+    st = r.get("stats") or {}
+    old = [n for n in dict.fromkeys((r.get("members") or []) + (st.get("who") or [])) if n in ren]
+    if not old: return False
+    ren = {n: ren[n] for n in old}
+    fix = lambda t: rename_text(t, ren)
+    for k in list(r):
+        if k in CLEAN_KEYS + ("members", "checked"): r[k] = map_str(r[k], fix)
+    r["members"] = list(dict.fromkeys(r.get("members") or []))
+    if st:
+        st["who"] = list(dict.fromkeys(fix(n) for n in st.get("who") or []))
+        for b in st.get("bins") or []:
+            t = {}
+            for n, x in b["talk"].items(): t[fix(n)] = t.get(fix(n), 0) + x
+            b["talk"] = t
+    return True
+
+
+def new_member(name):
+    return dict(name=name, short=member_short(name), nick=[], wrong={})
+
+
+def put_member(m):
+    """新增或更新成員表裡的一位(依本名)"""
+    ms = load_members()
+    for i, x in enumerate(ms):
+        if x["name"] == m["name"]: ms[i] = m; break
+    else: ms.append(m)
+    save_members(ms)
+
+
+def member_words(m):
+    """這位成員所有的稱呼(本名、簡稱、暱稱、聽錯的寫法)"""
+    return [x for x in dict.fromkeys([m["name"], m["short"]] + host_aliases(m["name"]) + m["nick"] + list(m["wrong"])) if len(x) >= 2]
+
+
+GENERIC_PART = re.compile(r"雑談|歌枠|朝活|昼活|初見|歓迎|asmr|ゲーム|配信|実況|コラボ|同時視聴|晩酌|切り抜き|切抜|新人|v-?tuber|記念|耐久|参加型|概要|"
+                          r"お絵|作業|睡眠|歌ってみた|karaoke|live|shorts?|vol\.?|part|#|\d{2,}|睡|雜談|聯動|遊戲", re.I)
+
+
+VID_LAST = set("AEIMQUYcgkosw048")  # YouTube 影片 ID 的最後一個字只會是這 16 個
+
+
+def id_like(s):
+    """像不像 YouTube 影片 ID:11 個英數字(含 - _),而且不是普通英文單字"""
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", s)) and s[-1] in VID_LAST \
+        and bool(re.search(r"\d|[a-z][A-Z]|[A-Z]{2}.*[a-z]", s))
+
+
+def split_id(stem):
+    """檔名 → (標題, 影片 ID)。ID 後面可能還有別的字尾(_converted、.bi、_part1、 (1)…),所以不能直接把最後 11 個字當成 ID"""
+    stem = stem or ""
+    for pre, tail in ((r"[-\[(]", r"[\])]?(?:[_. \-(\[][\x20-\x7e]{0,30})?$"), (r"[_ ]", r"[\])]?$")):
+        for m in re.finditer(rf"(?={pre}([A-Za-z0-9_-]{{11}})({tail}))", stem):
+            if m.start() and id_like(m.group(1)): return stem[:m.start()].rstrip(" -_[("), m.group(1)
+    return stem, ""
+
+
+def odd_name(n):
+    """不像人名、比較像影片 ID 碎片的名字(例:cHYMzk、モニカ・メロデ-7R)"""
+    n = n or ""
+    return bool(re.search(r"[\u3040-\u9fff][-_][A-Za-z0-9_-]{1,11}$", n) or re.fullmatch(r"[a-z]+[A-Z]{2,}[A-Za-z0-9_-]*", n)
+                or re.fullmatch(r"(?=.*\d)(?=.*[a-z])(?=.*[A-Z])[A-Za-z0-9_-]{4,11}", n))
+
+
+def title_names(title):
+    """標題裡並列的名字:【A/B/C】(檔名裡的 / 會變成 _ 或 ⧸);回傳 [(名字, 是不是被截斷)]"""
+    t = split_id(title)[0]
+    best = []
+    for m in re.finditer(r"[\u3010\[]([^\u3010\u3011\[\]]*)(\u3011|\]|$)", t):
+        ps = [p.strip(" \u3000・") for p in re.split(r"[/\uff0f\u29f8_×✕&\uff06、,]|\s[xX]\s", m.group(1))]
+        ps = [p for p in ps if p]
+        ok = [(p, not m.group(2) and i == len(ps) - 1) for i, p in enumerate(ps)
+              if 2 <= len(p) <= 20 and not GENERIC_PART.search(p) and re.search(r"[\u3040-\u9fffA-Za-z]", p) and not odd_name(p)]
+        if len(ps) >= 2 and len(ok) == len(ps) and len(ok) > len(best): best = ok
+    return best
+
+
+def stream_desc(srts, src=None):
+    for p in [x for x in list(srts) + [src] if x]:
+        b = sub_base(p) if p.lower().endswith((".srt", ".txt", ".json")) else os.path.splitext(p)[0]
+        for ij in (b + ".info.json", os.path.splitext(b)[0] + ".info.json"):
+            try: return str(json.load(open(ij, encoding="utf-8")).get("description") or "")[:3000]
+            except (OSError, ValueError, AttributeError): pass
+    return tags_of(srts, src).get("desc", "")
+
+
+def detect_members(srts, src=None):
+    """從標題、頻道名稱、說明欄找成員:回傳 (成員表裡有的, 標題裡並列但成員表沒有的名字)"""
+    meta, ms = stream_meta(srts, src), load_members()
+    head = gnorm(" ".join(meta["titles"] + meta["channels"]))
+    parts = max((title_names(t) for t in meta["titles"]), key=len, default=[])
+    known = [m for m in ms if gnorm(m["name"]) in head and not odd_name(m["name"])]
+    if len(known) + len(parts) >= 1:  # 標題已經看得出是連動時,說明欄裡的成員也算(標題可能被截斷)
+        d = gnorm(stream_desc(srts, src))
+        known += [m for m in ms if m not in known and len(m["name"]) >= 3 and gnorm(m["name"]) in d and len(parts) >= 2]
+    cands = []
+    for p, cut in parts:
+        g = gnorm(p)
+        if any(g in gnorm(m["name"]) or gnorm(m["name"]) in g for m in known): continue
+        hit = next((m for m in ms if m not in known and (g in map(gnorm, member_words(m))
+                    or cut and len(g) >= 3 and gnorm(m["name"]).startswith(g))), None)
+        if hit: known.append(hit)
+        else: cands.append(p)
+    return known, cands
+
+
+def spk_path(srt):
+    return sub_base(srt) + ".spk.json"
+
+
+def load_spk(srt):
+    d = load_json(spk_path(srt), {})
+    d.setdefault("members", []); d.setdefault("segs", [])
+    ren = member_renames()
+    if any(n in ren for n in d["members"]) or any(e.get("n") in ren for e in d["segs"]):  # 本名改過:換成現在的名字
+        d["members"] = list(dict.fromkeys(ren.get(n, n) for n in d["members"]))
+        d["segs"] = [dict(e, n=ren.get(e.get("n"), e.get("n") or "")) for e in d["segs"]]
+    return d
+
+
+def save_spk(srt, d):
+    write_text(spk_path(srt), json.dumps(d, ensure_ascii=False))
+
+
+def collab_info(srts, c, src=None, mode=None):
+    """這場是不是多人連動、有哪些成員:dict(on, members, ok=名單確認過, how)"""
+    mode = mode or c.get("collab") or "auto"
+    off = dict(on=False, members=[], ok=True, how="")
+    if mode == "off": return off
+    lib = {m["name"]: m for m in load_members()}
+    saved = [lib.get(n) or new_member(n) for n in load_spk(srts[0])["members"]]
+    odd = [m["name"] for m in saved if odd_name(m["name"])]  # 舊版把影片 ID 的碎片當成名字存起來了 → 要重新確認
+    if len(saved) >= 2: return dict(on=True, members=saved, ok=not odd, sure=[m for m in saved if m["name"] not in odd], how="已確認的名單")
+    known, cands = detect_members(srts, src)
+    if len(known) >= 2 and not cands: return dict(on=True, members=known, ok=True, sure=known, how="標題 / 說明欄")
+    ms = known + [new_member(n) for n in cands]
+    if mode == "on": return dict(on=True, members=ms, ok=False, sure=known, how="標題" if ms else "沒有找到名單")
+    title = " ".join(stream_meta(srts, src)["titles"])
+    if len(known) >= 1 and len(ms) >= 2 or len(ms) >= 3 or len(ms) == 2 and re.search(r"コラボ|collab|聯動|連動|対決|オフ", title, re.I):
+        return dict(on=True, members=ms, ok=False, sure=known, how="標題")
+    return off
+
+
+def cut_names(srts, src=None):
+    """標題被截斷、可能不完整的名字(例:モニカ・メロデ)"""
+    return [p for t in stream_meta(srts, src)["titles"] for p, cut in title_names(t) if cut]
+
+
+def spk_map(segs, entries):
+    """把存好的標記依時間重疊對應到目前的段落:[(名字, 是不是手動)];大部分重疊的是同一個人才算"""
+    es, out, i = sorted(entries, key=lambda e: e["s"]), [], 0
+    for s in segs:
+        a, b = s["start"], s["end"]
+        while i < len(es) and es[i]["e"] <= a and es[i]["e"] < b - 60: i += 1
+        got, j = {}, i
+        while j < len(es) and es[j]["s"] < b:
+            o = min(b, es[j]["e"]) - max(a, es[j]["s"])
+            if o > 0:
+                g = got.setdefault(es[j].get("n") or "", [0, False]); g[0] += o; g[1] |= bool(es[j].get("m"))
+            j += 1
+        tot = sum(g[0] for g in got.values())
+        n, g = max(got.items(), key=lambda x: x[1][0], default=("", [0, False]))
+        out.append((n, g[1]) if tot >= (b - a) * 0.5 and g[0] >= tot * 0.7 else ("", False))
+    return out
+
+
+def spk_labels(srt, segs):
+    """每段的說話者簡稱(不確定的是空字串)"""
+    d = load_spk(srt)
+    if not d["segs"]: return [""] * len(segs)
+    lib = {m["name"]: m["short"] for m in load_members()}
+    return [lib.get(n) or member_short(n) if n else "" for n, _ in spk_map(segs, d["segs"])]
+
+
+def label_text(t, name):
+    return f"{name}{SPK_SEP}{t}" if name and t.strip() else t
+
+
+def strip_label(t, names):
+    a, sep, b = t.partition(SPK_SEP)
+    return b if sep and a in names else t
+
+
+def label_names(srt):
+    lib = {m["name"]: m["short"] for m in load_members()}
+    d = load_json(MEMBERS_PATH, {})  # 改名以前標註的名字也要認得,才拿得掉
+    return {lib.get(n) or member_short(n) for n in load_spk(srt)["members"]} | set(lib.values()) \
+        | set(d.get("shorts") or []) | set(map(member_short, d.get("renames") or {}))
+
+
+def write_spk_files(srt, segs, bi=True):
+    """標記改變後:重寫 .spk.srt(有標註的字幕),以及雙語字幕上的標註;回傳寫入的檔案"""
+    lab, made = spk_labels(srt, segs), []
+    p = sub_base(srt) + ".spk.srt"
+    if any(lab):
+        write_text(p, srt_text([dict(s, text=label_text(s["text"], n)) for s, n in zip(segs, lab)])); made.append(p)
+    elif os.path.exists(p):
+        write_text(p, srt_text(segs)); made.append(p)
+    p = sub_base(srt) + ".bi.srt"
+    if os.path.exists(p):
+        try:
+            old, names = parse_srt(p), label_names(srt)
+            bl = spk_labels(srt, old) if bi else [""] * len(old)
+            new = [dict(s, text=label_text(strip_label(s["text"], names), n)) for s, n in zip(old, bl)]
+            if new != old: write_text(p, srt_text(new)); made.append(p)
+        except (OSError, ValueError):
+            pass
+    return made
+
+
+def spk_model(log=print):
+    """聲紋模型:第一次用時下載(約 26MB,核對雜湊)"""
+    if os.path.isfile(SPK_MODEL): return SPK_MODEL
+    log("下載聲紋模型(約 26MB,只有第一次)...")
+    os.makedirs(os.path.dirname(SPK_MODEL), exist_ok=True)
+    h, tmp = hashlib.sha256(), SPK_MODEL + ".part"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(SPK_MODEL_URL, headers={"User-Agent": "FWhisperGUI"}), timeout=60) as r, open(tmp, "wb") as f:
+            while True:
+                b = r.read(1 << 18)
+                if not b: break
+                h.update(b); f.write(b)
+    except (OSError, http.client.HTTPException) as e:
+        raise AIError(f"聲紋模型下載失敗({e}),請確認網路後再試")
+    if h.hexdigest() != SPK_MODEL_SHA:
+        os.remove(tmp); raise AIError("聲紋模型下載不完整(雜湊不符),請再試一次")
+    os.replace(tmp, SPK_MODEL)
+    return SPK_MODEL
+
+
+def spk_job(d, log=print, cancel=None):
+    """在 venv 執行聲紋計算(SPK_CODE);結果寫到 d["out"],失敗時丟 AIError"""
+    if not os.path.exists(VENV_PY): raise AIError("分辨說話者需要先安裝環境(主視窗「安裝 / 修復環境」)")
+    d["model"] = spk_model(log)
+    code, job = os.path.join(APP_DIR, "spk.py"), d["out"] + ".job"
+    write_text(code, SPK_CODE)
+    write_text(job, json.dumps(d, ensure_ascii=False))
+    p = subprocess.Popen([VENV_PY, "-u", code, job], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         text=True, encoding="utf-8", errors="replace", env=clean_env(), creationflags=NOWIN)
+    if cancel is not None:  # 按停止時結束子程序
+        def watch():
+            while p.poll() is None:
+                if cancel.is_set(): kill_tree(p); return
+                time.sleep(0.3)
+        threading.Thread(target=watch, daemon=True).start()
+    err, ok, tail = "", False, ""
+    for line in p.stdout:
+        try: d = json.loads(line)
+        except ValueError: tail = line.strip()[-200:] or tail; continue
+        if not isinstance(d, dict): continue
+        if d.get("log"): log(d["log"])
+        err, ok = d.get("err") or err, ok or bool(d.get("ok"))
+    p.wait()
+    try: os.remove(job)
+    except OSError: pass
+    if cancel is not None and cancel.is_set(): raise AIError("已停止")
+    if not ok: raise AIError("計算聲紋失敗:" + (err or tail or f"結束碼 {p.returncode}"))
+
+
+def spk_embed(media, segs, k, log=print, cancel=None):
+    """計算每段的聲紋並分成 k 群(結果放快取);回傳 dict(vec, cl)"""
+    os.makedirs(SPK_CACHE_DIR, exist_ok=True)
+    st = os.stat(media)
+    out = os.path.join(SPK_CACHE_DIR, hashlib.sha1(os.path.normcase(os.path.abspath(media)).encode("utf-8")).hexdigest()[:16] + ".json")
+    spk_job(dict(media=media, out=out, k=k, sig=f"{st.st_size}-{int(st.st_mtime)}",
+                 segs=[[round(s["start"], 3), round(s["end"], 3)] for s in segs]), log, cancel)
+    return json.load(open(out, encoding="utf-8"))
+
+
+def vdec(s):
+    a = array.array("b", base64.b64decode(s))
+    n = math.sqrt(sum(x * x for x in a)) or 1.0
+    return [x / n for x in a]
+
+
+def vmean(vs):
+    m = [sum(c) for c in zip(*vs)]
+    n = math.sqrt(sum(x * x for x in m)) or 1.0
+    return [x / n for x in m]
+
+
+def vdot(a, b):
+    return sum(map(operator.mul, a, b))
+
+
+def spk_key(s):
+    return f"{round(s['start'], 3):.2f}-{round(s['end'], 3):.2f}"
+
+
+def spk_assign(segs, emb, samples, manual=None):
+    """依每位成員的樣本向量 {名字: [向量...]} 標記每一段;不確定的留空。回傳 (標記 [{s,e,n,m}], {名字: 這場的平均聲紋})
+    先用樣本標出很確定的段落,再拿那些段落更新每個人的聲紋(適應這場的麥克風與 BGM),重複幾次"""
+    names = list(samples)
+    vec = [((emb["vec"].get(spk_key(s)) or [None, []])) for s in segs]
+    V = [vdec(v[0]) if v[0] else None for v in vec]
+    base = [vmean(samples[n]) for n in names]
+    C = list(base)
+    manual = manual or {}
+
+    def rank(v):
+        r = sorted(((vdot(v, c), j) for j, c in enumerate(C)), reverse=True)
+        return r[0][1], r[0][0], r[0][0] - (r[1][0] if len(r) > 1 else 0)
+    for _ in range(3):
+        got = [[] for _ in names]
+        for i, v in enumerate(V):
+            if v is None or segs[i]["end"] - segs[i]["start"] < 2: continue
+            if manual.get(i) in names: got[names.index(manual[i])].append(v); continue
+            j, sim, m = rank(v)
+            if m > 0.12 and sim > SPK_MIN: got[j].append(v)
+        C = [vmean([[x * 0.3 for x in base[j]], [x * 0.7 for x in vmean(g)]]) if len(g) > 5 else base[j] for j, g in enumerate(got)]
+    out = []
+    for i, (s, v) in enumerate(zip(segs, V)):
+        n, dur = "", s["end"] - s["start"]
+        if i in manual: out.append(dict(s=s["start"], e=s["end"], n=manual[i], m=True)); continue
+        if v is not None:
+            j, sim, m = rank(v)
+            if sim >= SPK_MIN and m >= (SPK_MARGIN if dur >= 0.8 else SPK_MARGIN * 1.5): n = names[j]
+            if n and vec[i][1]:  # 長的段落:有明顯一部分是別人在說 → 不只一個人,不標
+                ws = [rank(vdec(w)) for w in vec[i][1]]
+                other = sum(1 for wj, wsim, wm in ws if wj != j and wm > 0.10 and wsim > SPK_MIN)
+                if other >= max(1, len(ws) * 0.4): n = ""
+        out.append(dict(s=s["start"], e=s["end"], n=n))
+    return out, {n: C[j] for j, n in enumerate(names)}
+
+
+VOICE_MAX = 5  # 每位成員最多留幾個聲音樣本(單人音檔、多人連動分開算)
+
+
+def load_voices():
+    return {n: v for n, v in load_json(VOICES_PATH, {}).items() if isinstance(v, list) and v}
+
+
+def voice_src(d=None):
+    """每個樣本的來源 {名字: [{k: solo/collab, f: 檔名, d: 日期}]},跟樣本一一對應(舊版存的沒有來源)"""
+    d = load_voices() if d is None else d
+    s = load_json(VOICES_PATH, {}).get("_src") or {}
+    out = {}
+    for n, v in d.items():
+        x = [y if isinstance(y, dict) else {} for y in s.get(n) or []] if isinstance(s, dict) else []
+        out[n] = x if len(x) == len(v) else [{} for _ in v]
+    return out
+
+
+def save_voices(d, src):
+    """超過上限時先刪最舊的;_src 是 dict,舊版程式讀的時候會略過"""
+    D, S = {}, {}
+    for n, v in d.items():
+        ps, cnt, keep = list(zip(v, src.get(n) or [{} for _ in v])), {}, []
+        for x in reversed(ps):
+            k = x[1].get("k") or "collab"
+            cnt[k] = cnt.get(k, 0) + 1
+            if cnt[k] <= VOICE_MAX: keep.append(x)
+        if keep: D[n], S[n] = [x[0] for x in keep[::-1]], [x[1] for x in keep[::-1]]
+    write_text(VOICES_PATH, json.dumps(dict(D, _src=S), ensure_ascii=False))
+
+
+def put_voices(items, kind):
+    """items:[(名字, 編碼好的聲紋, 檔名)];同一位成員、同一個檔案重複加入時換掉舊的"""
+    d = load_voices(); src = voice_src(d)
+    for n, v, f in items:
+        a, b = d.setdefault(n, []), src.setdefault(n, [])
+        for i in range(len(a) - 1, -1, -1):
+            if f and b[i].get("f") == f and b[i].get("k") == kind: del a[i], b[i]
+        a.append(v); b.append(dict(k=kind, f=f, d=datetime.date.today().isoformat()))
+    save_voices(d, src)
+
+
+def add_voices(cent, f=""):
+    """這場確認過的聲紋存進聲音樣本,下次連動直接用"""
+    def enc(v):
+        k = 127 / max(max(abs(x) for x in v), 1e-9)
+        return base64.b64encode(array.array("b", [int(round(x * k)) for x in v]).tobytes()).decode()
+    put_voices([(n, enc(v), f) for n, v in cent.items()], "collab")
+
+
+def drop_voice(name, idx=None):
+    """刪除一位成員的樣本;idx = 第幾個(可以多個),不給就全部"""
+    d = load_voices(); src = voice_src(d)
+    if name not in d: return
+    if idx is None: d.pop(name)
+    else:
+        d[name] = [x for i, x in enumerate(d[name]) if i not in idx]; src[name] = [x for i, x in enumerate(src[name]) if i not in idx]
+    save_voices(d, src)
+
+
+def voice_scan(files, log=print, cancel=None):
+    """單人音檔 [(影音檔, 字幕段落或 None)] → 每個檔案 dict(n, groups=[{c 聲紋, n 片段數, r 比例, clips}]) 或 dict(err)"""
+    out = os.path.join(APP_DIR, f"voice_scan_{time.time_ns()}.json")
+    spk_job(dict(voice=True, out=out, files=[dict(media=m, segs=[[s["start"], s["end"]] for s in sg] if sg else None) for m, sg in files]), log, cancel)
+    r = json.load(open(out, encoding="utf-8"))
+    os.remove(out)
+    return r
+
+
+def voice_check(name, vec, ratio, more=()):
+    """聲音樣本存進去之前的檢查:回傳 (跟這位成員其他樣本的相似度或 None, 提醒)。more:這次一起加入的其他檔案的聲紋"""
+    d, v = load_voices(), vdec(vec)
+    own = [vdec(x) for x in list(d.get(name) or []) + list(more) if x != vec]
+    sim = vdot(vmean(own), v) if own else None
+    oth = max(((vdot(vmean([vdec(x) for x in y]), v), n) for n, y in d.items() if n != name), default=(0, ""))
+    note = []
+    if ratio < 0.6: note.append("說話的可能不只一個人")
+    if sim is not None and sim < 0.6: note.append("跟他的其他樣本差很多")
+    if oth[0] >= 0.8 or sim is not None and oth[0] > max(sim, 0.6): note.append(f"跟「{oth[1]}」很像")
+    return sim, note
+
+
+def spk_auto(srt, segs, members, media, log=print, cancel=None, bi=True):
+    """自動標記:每位成員都有聲音樣本才做(少一個人的話,他說的話會被算到別人頭上)。回傳標了幾段;沒辦法標時回傳 None"""
+    names, voices = [m["name"] for m in members], load_voices()
+    old = load_spk(srt)
+    if any(e.get("n") for e in old["segs"]) and set(old["members"]) == set(names): return sum(1 for n in spk_labels(srt, segs) if n)
+    miss = [n for n in names if n not in voices]
+    if len(names) < 2 or miss or not media:
+        if miss: log(f"  還沒有聲音樣本:{'、'.join(miss)}(到「成員與說話者」指定一次,或從他的單人音檔新增,以後就會自動標註)")
+        elif not media: log("  找不到影音檔,沒辦法分辨說話者")
+        return None
+    emb = spk_embed(media, segs, len(names) + 2, lambda t: log("  " + t), cancel)
+    man = {i: n for i, (n, m) in enumerate(spk_map(segs, old["segs"])) if m and n}
+    es, _ = spk_assign(segs, emb, {n: [vdec(v) for v in voices[n]] for n in names}, man)
+    save_spk(srt, dict(old, members=names, segs=es))
+    write_spk_files(srt, segs, bi)
+    return sum(1 for e in es if e["n"])
+
+
+def fix_heard(segs, members):
+    """把成員表裡指定要修正的「聽錯的寫法」改掉(例:スリスリ → シュリシュリ);回傳改了幾段"""
+    rules = sorted(((a, b) for m in members for a, b in m["wrong"].items() if a and b and a != b), key=lambda x: -len(x[0]))
+    n = 0
+    for s in segs:
+        t = s["text"]
+        for a, b in rules: t = t.replace(a, b)
+        if t != s["text"]: s["text"] = t; n += 1
+    return n
+
+
+def collab_todos(srt, c, src=None):
+    """多人連動還缺的資料:名單沒確認、有人沒有聲音樣本"""
+    col = collab_info([srt], c, src)
+    if not col["on"]: return []
+    names = [m["name"] for m in col["members"]]
+    if not col["ok"]:
+        odd = [n for n in names if odd_name(n)]
+        return [dict(kind="member", text="多人連動的成員名單還沒確認:" + ("、".join(names) or "標題裡找不到名字,請自己填")
+                     + (f"({'、'.join(odd)} 看起來不是人名,請改成本名)" if odd else ""))]
+    miss = [n for n in names if n not in load_voices()]
+    if miss and not any(e.get("n") for e in load_spk(srt)["segs"]):
+        return [dict(kind="voice", text=f"還沒有聲音樣本:{'、'.join(miss)}(字幕沒有標註說話者)")]
+    return []
+
+
+SIDE_SRT = (".bi.srt", ".spk.srt")
+
+
+def main_srt(p):
+    """選到雙語字幕(.bi.srt)或標註說話者的字幕(.spk.srt)時,回傳同名的原字幕;沒有原字幕就回傳原本的路徑"""
+    low = (p or "").lower()
+    for e in SIDE_SRT:
+        if low.endswith(e) and os.path.exists(p[:-len(e)] + ".srt"):
+            m = p[:-len(e)] + ".srt"
+            adopt_spk(p, m)
+            return m
+    return p
+
+
+def adopt_spk(p, m):
+    """之前直接對 .bi.srt 確認過成員、標過說話者時,把那份標記帶到原字幕(原字幕自己有標記時不動)"""
+    d, a = load_spk(p), load_spk(m)
+    if not d["members"] or any(e.get("n") for e in a["segs"]) and not any(odd_name(n) for n in a["members"]): return False
+    if any(e.get("n") for e in a["segs"]) and not any(e.get("n") for e in d["segs"]): return False
+    save_spk(m, d)
+    return True
+
+
+def srt_from_bi(p):
+    """只有雙語 / 標註字幕、沒有原字幕時:取出原文另存成「標題.srt」,名字標註變成說話者標記"""
+    e = next(e for e in SIDE_SRT if p.lower().endswith(e))
+    m, names, segs = p[:-len(e)] + ".srt", label_names(p), []
+    full = {x["short"]: x["name"] for x in load_members()}
+    es = []
+    for s in parse_srt(p):
+        t = s["text"].split("\n")[0] if e == ".bi.srt" else s["text"]
+        a, sep, _ = t.partition(SPK_SEP)
+        segs.append(dict(s, text=strip_label(t, names)))
+        es.append(dict(s=s["start"], e=s["end"], n=full.get(a, "") if sep else ""))
+    write_text(m, srt_text(segs))
+    if not adopt_spk(p, m) and any(x["n"] for x in es):
+        save_spk(m, dict(members=list(dict.fromkeys(x["n"] for x in es if x["n"])), segs=es))
+    return m
+
+
+def nick_hints(segs, members, limit=12):
+    """不用 AI:字幕裡常出現、跟某位成員的名字有兩個假名以上相同的稱呼(ポタチ、モニモニ、シュリシュリ…),還沒歸戶的"""
+    kata = lambda t: "".join(chr(ord(c) + 0x60) if "\u3041" <= c <= "\u3096" else c for c in t)
+    have = {kata(w) for m in members for w in member_words(m)}
+    names = [(m["name"], kata(re.sub(r"[^\u3041-\u30fc]", "", m["name"]))) for m in members]
+    cnt = {}
+    for s in segs:
+        t = flat(s["text"])
+        for w in set(KATA_RE.findall(t)) | {m.group(1) for m in re.finditer(r"([\u3041-\u3096\u30fc]{2,6}?)(?:ちゃん|さん|たん)", t)} \
+                | {m.group(0) for m in re.finditer(r"([\u3041-\u3096\u30a1-\u30fa]{2,4})\1", t)}:
+            if 3 <= len(w) <= 8 or w * 2 in t: cnt.setdefault(w, []).append(t)
+    rows = []
+    for w, ex in cnt.items():
+        k = kata(w)
+        if len(ex) < 3 or k in have: continue
+        who = [n for n, f in names if any(k[i:i + 2] in f for i in range(min(2, len(k) - 1)))]
+        # 整個詞跟名字的關係要夠近:重複兩次的暱稱,或名字的兩個字加上最多兩個字
+        if len(who) == 1 and (len(k) % 2 == 0 and k[:len(k) // 2] == k[len(k) // 2:] or len(k) <= 4):
+            rows.append(dict(w=w, n=len(ex), ex=max(ex, key=len)[:60], who=who[0], kind="nick", fix=""))
+    return sorted(rows, key=lambda x: -x["n"])[:limit]
+
+
+def collab_use(col):
+    """整理、翻譯實際採用的名單:還沒確認時,只用成員表裡本來就有的名字,標題猜的不拿來當本名"""
+    return col if not col["on"] or col["ok"] else dict(col, members=col.get("sure") or [], more=True)
+
+
+# 名字候選:字幕裡常出現、像人名的詞,讓 AI 猜是哪位成員,再由使用者確認
+NAME_CAND_RE = re.compile(r"([\u3041-\u3096\u30a1-\u30fa\u30fc\u4e00-\u9fff々]{2,8}?)(?:ちゃん|さん|くん|さま|様|先輩|たん)")
+KATA_RE = re.compile(r"[\u30a1-\u30fa\u30fc]{2,9}")
+WHO_SCHEMA = {"type": "object", "required": ["items"], "properties": {"items": {"type": "array", "items": {
+    "type": "object", "required": ["w", "who", "kind", "fix"], "properties": {
+        "w": {"type": "string"}, "who": {"type": "integer"}, "kind": {"type": "string", "enum": ["nick", "wrong", "none"]}, "fix": {"type": "string"}}}}}}
+
+
+def name_words(segs, members):
+    """[(詞, 次數, 例句)]:成員表已經有的寫法不列"""
+    have = {gnorm(w) for m in members for w in member_words(m)}
+    lines, cnt = [flat(s["text"]) for s in segs], {}
+    for t in lines:
+        for w in {m.group(1) for m in NAME_CAND_RE.finditer(t)} | set(KATA_RE.findall(t)) | {m.group(1) * 2 for m in re.finditer(r"([\u3041-\u3096]{2,3})\1", t)}:
+            if len(w) >= 2 and gnorm(w) not in have: cnt.setdefault(w, []).append(t)
+    rows = [(w, len(v), max(v, key=len)[:60]) for w, v in cnt.items() if len(v) >= 2 or any(re.search(re.escape(w) + r"(?:ちゃん|さん)", t) for t in v)]
+    return sorted(rows, key=lambda x: -x[1])[:80]
+
+
+def name_guess(ai, segs, members, log=print):
+    """回傳 [dict(w, n, ex, who=本名或空白, kind=nick/wrong, fix)]:AI 覺得是成員的稱呼才列"""
+    rows, out = name_words(segs, members), []
+    who = "\n".join(f"{i}. {m['name']}(已知的稱呼:{'、'.join(member_words(m)[1:]) or '無'})" for i, m in enumerate(members, 1))
+    sys_ = ("你是直播字幕的人名整理助手。字幕是語音辨識的結果,同一個人的暱稱常被寫成很多種寫法。\n"
+            f"這場直播的成員:\n{who}\n0. 不是成員(其他人、普通名詞、遊戲或商品名稱)\n"
+            "依讀音與例句,判斷下面每個詞是在叫哪位成員:who 填編號,不是成員或不確定填 0。\n"
+            "kind:nick = 真的會這樣叫的暱稱;wrong = 語音辨識聽錯的寫法;none = 不是成員。\n"
+            "fix:kind 是 wrong 時,填正確的寫法(那位成員的暱稱或名字);其他情況留空白。\n"
+            '只輸出 JSON:{"items":[{"w":"詞","who":1,"kind":"wrong","fix":"正確寫法"}]}')
+    for k in range(0, len(rows), 25):
+        log(f"找名字 {k // 25 + 1} / {(len(rows) + 24) // 25}...")
+        part = {w: (n, ex) for w, n, ex in rows[k:k + 25]}
+        o = ai.chat_json(sys_, "\n".join(f"- {w}({n} 次)例句:{ex}" for w, (n, ex) in part.items()),
+                         lambda o: isinstance(o.get("items"), list), temperature=0.1, max_tokens=2000, schema=WHO_SCHEMA)
+        for x in o["items"]:
+            if not isinstance(x, dict) or x.get("w") not in part: continue
+            try: i = int(x.get("who") or 0)
+            except (TypeError, ValueError): continue
+            if not 1 <= i <= len(members) or x.get("kind") == "none": continue
+            n, ex = part.pop(x["w"])
+            out.append(dict(w=x["w"], n=n, ex=ex, who=members[i - 1]["name"], kind="wrong" if x.get("kind") == "wrong" else "nick",
+                            fix=str(x.get("fix") or "").strip()))
+    return sorted(out, key=lambda x: (x["who"], -x["n"]))
+
+
+def map_str(o, fn):
+    """對巢狀資料裡的每個字串套用 fn(字典的鍵不動)"""
+    if isinstance(o, str): return fn(o)
+    if isinstance(o, list): return [map_str(x, fn) for x in o]
+    if isinstance(o, dict): return {k: v if k == "src" else map_str(v, fn) for k, v in o.items()}  # src = 字幕原文,不改
+    return o
+
+
+def to_official(text, members):
+    """別名一律換成本名;「主播」在多人連動裡不知道是誰,改成「有人」"""
+    al = {w: m["name"] for m in members for w in member_words(m) if w != m["name"]}
+    # 同一個寫法屬於兩個人時不換
+    for m in members:
+        for w in member_words(m):
+            if w in al and al[w] != m["name"]: al.pop(w)
+    full = sorted((m["name"] for m in members), key=len, reverse=True)
+    pat = "|".join([re.escape(n) for n in full] + [re.escape(w) for w in sorted(al, key=len, reverse=True)])
+    if pat:
+        # 後面還接著片假名 / 平假名名字的一部分時不換(例:モニカモカ);前後是假名也不換,避免換到別的詞
+        text = re.sub(f"(?<![\u30a1-\u30fa\u30fc])({pat})(?![\u30a1-\u30fa\u30fc])(?:ちゃん|さん|桑|醬|酱|小姐)?", lambda m: al.get(m.group(1), m.group(1)), text)
+        for n in full: text = re.sub(re.escape(n) + r"\s*[\uff08(]" + re.escape(n) + r"[\uff09)]", n, text)
+    text = text.replace("主播們", "成員們")
+    return re.sub(r"(?<![各位女新其他名])主播(?![名稱身])", "有人", text)
+
+
+# 名字的讀音:假名、英文字母與常見的音譯用字都換成羅馬拼音,用來找出同一個名字的其他寫法
+ROMA = dict(zip("アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲンガギグゲゴザジズゼゾダヂヅデドバビブベボパピプペポヴ",
+                ("a i u e o ka ki ku ke ko sa shi su se so ta chi tsu te to na ni nu ne no ha hi fu he ho ma mi mu me mo ya yu yo ra ri ru re ro wa o n "
+                 "ga gi gu ge go za ji zu ze zo da ji zu de do ba bi bu be bo pa pi pu pe po vu").split()))
+ROMA.update(zip("ァィゥェォャュョ", "a i u e o ya yu yo".split()))
+for _r, _cs in dict(ka="卡咖喀", na="納娜拿那", ri="莉里麗利璃梨", ra="拉菈蘿", a="亞阿婭雅亚娅", ru="爾魯露璐", re="蕾蕾雷", ni="妮尼", mo="莫摩", me="美梅", ro="洛羅",
+                    di="迪蒂帝", po="波", ta="塔", chi="奇琪", ki="基綺", be="貝蓓", mi="米蜜密", gu="格古", shu="舒修秀朱", bi="比碧", o="歐奧", ma="瑪馬", sa="莎薩", ti="緹").items():
+    for _c in _cs: ROMA.setdefault(_c, _r)
+
+
+def romaji(t):
+    """「しゅり」「しゅuri」→ shuri;有不認得的字時回傳空字串"""
+    out, t = "", "".join(chr(ord(c) + 0x60) if "\u3041" <= c <= "\u3096" else c for c in unicodedata.normalize("NFKC", t or ""))
+    for c in t:
+        if c in "ャュョァィゥェォ" and out:
+            r = ROMA[c]
+            if c in "ャュョ" and out[-1] == "i": out = out[:-1] + (r[1:] if out[-3:] in ("shi", "chi") or out[-2:] == "ji" else r)
+            elif c in "ァィゥェォ" and out[-1] in "aeiou": out = out[:-1] + r
+            else: out += r
+        elif c in ROMA: out += ROMA[c]
+        elif c.isascii() and c.isalpha(): out += c.lower()
+        elif c == "ー": continue
+        elif c == "ッ" or c in "・ -": continue
+        else: return ""
+    return out
+
+
+FOREIGN = r"\u0400-\u04ff\u0900-\u097f\u0e00-\u0e7f\u0600-\u06ff\uac00-\ud7a3"  # 俄文、印地文、泰文、阿拉伯文、韓文
+
+
+def unify_names(text, members, full=True, skip=""):
+    """把成員名字的音譯、混合文字、寫壞的本名改回來(莫妮卡、Monica、モニ卡、しゅuri、グリミィベ亞…)。
+    full:一律改成本名;否則改成原本對應的稱呼(翻譯用)。skip:原文就有的英文寫法不改"""
+    if not text or not members: return text
+    words = [(w, m["name"]) for m in members for w in dict.fromkeys([m["short"], m["name"]] + host_aliases(m["name"]) + m["nick"]) if len(w) >= 2]
+    low = skip.lower()
+    # 1. 本名後半寫壞:アルカナ・グリミィベ亞 → アルカナ・グリミィベア
+    for m in members:
+        a, sep, b = m["name"].partition("・")
+        if not sep or len(b) < 3: continue
+        def tail(x):
+            t, n = x.group(1), 0
+            while n < min(len(t), len(b)) and t[n] == b[n]: n += 1
+            if n < 2: return x.group(0)
+            if n < len(b):  # 後面接著的片假名與音譯字也是名字的一部分
+                k = n
+                while k < len(t) and k < len(b) + 1 and ("\u30a1" <= t[k] <= "\u30fc" or ROMA.get(t[k]) and romaji(t[k])[:1] == romaji(b[min(k, len(b) - 1)])[:1]): k += 1
+                n = k
+            return m["name"] + t[n:]
+        text = re.sub(re.escape(a) + r"・([\u30a1-\u30fa\u30fc\u4e00-\u9fff]{2,%d})" % (len(b) + 6), tail, text)
+        text = re.sub("(" + re.escape(m["name"]) + ")(?:・" + re.escape(b[:3]) + "[\u30a1-\u30fa\u30fc]*[亞亚婭雅阿]?)+", r"\1", text)
+    rom = [(romaji(w), w, n) for w, n in words]
+    rom = [x for x in rom if len(x[0]) >= 4]
+
+    def best(r, lo):  # 回傳 (相似度, 換成什麼)
+        c = sorted(((difflib.SequenceMatcher(None, r, x, autojunk=False).ratio(), w, n) for x, w, n in rom), key=lambda z: -z[0])
+        if not c or c[0][0] < lo or any(n != c[0][2] and s > c[0][0] - 0.08 for s, _, n in c[1:]): return 0, None  # 兩個人都像 → 不猜
+        return c[0][0], c[0][2] if full else c[0][1]
+
+    # 2. 假名後面接著別種文字:しゅuri、アルkana、しゅरी、モニ卡、アル卡納
+    def mixed(x):
+        k, o = x.group(1), x.group(2)
+        if re.match("[" + FOREIGN + "]", o):
+            hit = {n: w for w, n in words if len(w) > len(k) and w.startswith(k)}
+            return x.group(0) if len(hit) != 1 else next(iter(hit)) if full else next(iter(hit.values()))
+        if any(k == w for w, _ in words): return x.group(0)  # 前面已經是完整的稱呼,後面是別的字
+        top = max(((*best(romaji(k + o[:n]), 0.8), n) for n in ([len(o)] if o[0].isascii() else range(1, len(o) + 1))), key=lambda z: z[0])
+        return top[1] + o[top[2]:] if top[1] else x.group(0)  # 音譯字後面可能接著一般中文,取最像的長度
+    text = re.sub(r"(?<![\u3041-\u3096\u30a1-\u30fa\u30fc])([\u3041-\u3096\u30a1-\u30fa\u30fc]{2,8})([A-Za-z]{1,8}|[" + FOREIGN + r"]{1,8}|[\u4e00-\u9fff]{1,3})", mixed, text)
+    # 3. 整個音譯成漢字:莫妮卡、波塔奇、阿爾卡納(3 個字以上才算,免得誤改一般詞)
+    def hanzi(x):
+        t, i, out = x.group(0), 0, ""
+        while i < len(t):
+            top = max(((*best(romaji(t[i:i + n]), 0.86), n) for n in range(3, min(8, len(t) - i) + 1)), key=lambda z: z[0], default=(0, None, 0))
+            if top[1]: out += top[1]; i += top[2]
+            else: out += t[i]; i += 1
+        return out
+    tr = "".join(c for c in ROMA if "\u4e00" <= c <= "\u9fff")
+    text = re.sub(f"[{tr}]{{3,}}", hanzi, text)
+    # 4. 整個寫成英文:Monica、Potachi、Suri Suri
+    def latin(x):
+        t = x.group(0)
+        if t.lower() in low: return t
+        r = re.sub(r"[ -]", "", t).lower().replace("c", "k").replace("kh", "ch")
+        return best(r, 0.84)[1] or t if len(r) >= 5 else t
+    return re.sub(r"(?<![A-Za-z0-9_@./\-])(?:([A-Za-z]{3,6})[ -]\1|[A-Za-z]{5,12})(?![A-Za-z0-9_@/\-])", latin, text, flags=re.I)
+
+
+LEAK_RE = re.compile(r"[\uac00-\ud7a3]+|[\u0400-\u04ff]{2,}|[\u0900-\u097f]+|[\u0e00-\u0e7f]{2,}|[\u0600-\u06ff]{2,}"
+                     r"|(?<![A-Za-z0-9_.@/-])[a-z\u00e0-\u00ff]{4,}(?![A-Za-z0-9_.@/-])"
+                     r"|(?<![A-Za-z0-9_.@/-])[a-z]{2,}-[a-z]{3,}(?![A-Za-z0-9_.@/-])"
+                     r"|(?<![A-Za-z0-9_.@/ -])[A-Z][a-z]{3,}(?:ing|tion|ness|ment|ly)(?![A-Za-z0-9_.@/ -])")
+
+
+def leaks(text, src=""):
+    """混進中文裡的其他語言:韓文、沒來由的英文(或其他拉丁字母)單字;原文就有的不算"""
+    low = src.lower()
+    return [w for w in LEAK_RE.findall(text or "") if w.lower() not in low]
+
+
+def to_trad(texts, keep=()):
+    """混進來的簡體句子轉成繁體(OpenCC,在 venv 執行);環境還沒安裝就原樣傳回"""
+    if not texts or not os.path.exists(VENV_PY): return list(texts)
+    p = os.path.join(APP_DIR, "trad.py")
+    try:
+        write_text(p, TRAD_CODE)
+        r = subprocess.run([VENV_PY, p], input=json.dumps(dict(texts=list(texts), keep=list(keep))), capture_output=True,
+                           text=True, encoding="utf-8", timeout=120, env=clean_env(), creationflags=NOWIN)
+        out = json.loads(r.stdout)
+        return out if isinstance(out, list) and len(out) == len(texts) else list(texts)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return list(texts)
+
+
+def ja_heavy(text, keep=()):
+    """中文整理裡有整句日文(引號裡的原文、人名不算)"""
+    t = re.sub(r"[\u300c\u300e\u300a\u3010][^\u300d\u300f\u300b\u3011]*[\u300d\u300f\u300b\u3011]", "", text or "")
+    for k in sorted((k for k in keep if k), key=len, reverse=True): t = t.replace(k, "")
+    for s in re.split(r"[\u3002\uff01\uff1f!?\n]", t):
+        h, n = len(re.findall(r"[\u3041-\u3096]", s)), len(re.sub(r"[\W_\d]", "", s))
+        if h >= 5 and h >= n * 0.22: return True
+    return False
+
+
+EN_FN = re.compile(r"\b(?:the|and|is|are|was|were|to|of|an?|in|on|that|this|they|she|he|her|his|with|for|by|from|about|as|it|has|have)\b", re.I)
+
+
+def en_heavy(text, keep=()):
+    """中文整理裡有整句英文(引號裡的原文、作品名稱不算)"""
+    t = re.sub(r"[\u300c\u300e\u300a\u3010][^\u300d\u300f\u300b\u3011]*[\u300d\u300f\u300b\u3011]", "", text or "")
+    for k in sorted((k for k in keep if k), key=len, reverse=True): t = t.replace(k, "")
+    fn = len(EN_FN.findall(t))
+    if fn >= 2 and re.search(r"(?:[A-Za-z][A-Za-z'\u2019-]*[ ,.;:]+){6,}[A-Za-z]", t): return True
+    ws, la = re.findall(r"[A-Za-z][A-Za-z'\u2019-]+", t), len(re.findall(r"[A-Za-z]", t))
+    return len(ws) >= 5 and fn >= 1 and la > len(re.sub(r"[\W_\dA-Za-z]", "", t)) * 4
+
+
+def foreign(text, keep=()):
+    return ja_heavy(text, keep) or en_heavy(text, keep)
+
+
+def all_str(o):
+    """巢狀資料裡的所有字串(src = 字幕原文,不算)"""
+    out = []
+    map_str(o, lambda t: out.append(t) or t)
+    return out
+
+
+CLEAN_KEYS = ("overview", "keypoints", "timeline", "themes", "observations", "events", "daily", "maps", "visuals", "facts", "unsure")
+
+
+def clean_summary(r, ai, src_text, keep, tl="zh-TW", members=(), log=print, host=None, others=()):
+    """整理結果的收尾:簡體轉繁體、整句日文 / 英文與混入其他語言的句子請 AI 改寫、別名換成本名
+    host、others:單人直播的主播與提到的其他人(多人連動用 members)"""
+    seen = []
+    def grab(t):
+        if t and t not in seen: seen.append(t)
+        return t
+    part = {k: r[k] for k in CLEAN_KEYS if k in r}
+    map_str(part, grab)
+    fix = {t: unify_names(t, members, skip=src_text) for t in seen} if members and tl.startswith("zh") else {t: t for t in seen}
+    if tl == "zh-TW": fix = dict(zip(seen, to_trad([fix[t] for t in seen], keep)))
+    keep2 = list(keep) + [w for m in [*members, *([host] if host else []), *others] for w in member_words(m)]
+
+    def rewrite(bad, sys_, line, good, size):
+        for k in range(0, len(bad), size):
+            g = bad[k:k + size]
+            try:
+                o = ai.chat_json(sys_, "\n".join(f"{i}. {line(t)}" for i, t in enumerate(g, 1)),
+                                 lambda o: tr_list(o, len(g)) is not None, temperature=0.1,
+                                 max_tokens=max(800, sum(len(t) for t in g) * 3), schema=tr_schema(len(g)))
+            except AIError as e:
+                if ai.cancel and ai.cancel.is_set(): raise
+                log(f"改寫失敗({e}),保留原樣")
+                if e.conn: break
+                continue
+            for t, new in zip(g, tr_list(o, len(g))):
+                new = re.sub(r"^\s*(?:\d+\.\s*)?(?:\(要改的字:[^)]*\))?", "", new).strip()
+                if new and good(t, new): fix[t] = re.sub(r"(?<=[\u3040-\u9fff]) (?=[\u3040-\u9fff])", "", new)  # 換掉外語單字後留下的空格
+
+    if tl.startswith("zh"):
+        tln, who = TL_NAME.get(tl, tl), "、".join(m["name"] for m in members)
+        bad = [t for t in seen if ja_heavy(fix[t], keep2)][:200]
+        if bad:
+            log(f"有 {len(bad)} 段寫成日文,翻成中文...")
+            rewrite(bad, f"下面每段是直播整理,應該用{tln}寫,卻寫成了日文(或中日文夾雜)。把每一段完整改寫成通順的{tln},意思、細節與數字不變,不要增加或刪減內容。"
+                    + (f"人名維持原樣,不要翻譯或音譯({who})。" if who else "人名維持原樣。") + "\n只輸出 JSON,鍵是編號:{\"1\":\"第1段\",\"2\":\"第2段\"}",
+                    lambda t: fix[t].replace("\n", " / ") if "\n" in fix[t] else fix[t],
+                    lambda t, new: not ja_heavy(new, keep2) and 0.35 < len(new) / max(len(t), 1) < 1.8, 4)
+        bad = [t for t in seen if en_heavy(fix[t], keep2)][:200]
+        for size in (3, 1):  # 一次改幾段;沒改好的再一段一段改
+            bad = [t for t in bad if en_heavy(fix[t], keep2)]
+            if not bad: break
+            log(f"有 {len(bad)} 段寫成英文,翻成中文...")
+            rewrite(bad, f"下面每段是直播整理,應該用{tln}寫,卻寫成了英文(或中英文夾雜)。把每一段完整翻譯成通順的{tln},意思、細節與數字不變,不要增加或刪減內容。"
+                    + "人名、作品名稱維持原樣。\n只輸出 JSON,鍵是編號:{\"1\":\"第1段\",\"2\":\"第2段\"}",
+                    lambda t: fix[t].replace("\n", " / "),
+                    lambda t, new: not foreign(new, keep2) and 0.12 < len(new) / max(len(fix[t]), 1) < 1.3, size)
+        bad = [t for t in seen if leaks(fix[t], src_text) and not en_heavy(fix[t], keep2)][:60]
+        if bad:
+            log(f"有 {len(bad)} 段混入其他語言,改寫...")
+            rewrite(bad, "下面每段是中文的直播整理,裡面混進了其他語言的單字。把那些單字改成意思相同的" + tln + ",其他文字一個字都不要改;"
+                    "人名、作品、商品、網站名稱維持原樣。\n只輸出 JSON,鍵是編號:{\"1\":\"第1段\",\"2\":\"第2段\"}",
+                    lambda t: f"(要改的字:{'、'.join(dict.fromkeys(leaks(fix[t], src_text)))}){fix[t]}",
+                    # 改寫後長度差太多代表被改掉內容,不採用
+                    lambda t, new: len(leaks(new, src_text)) < len(leaks(fix[t], src_text)) and 0.7 * len(LEAK_RE.sub("", fix[t])) < len(new) < 1.4 * max(len(fix[t]), 1), 5)
+    if members: fix = {t: to_official(unify_names(v, members, skip=src_text) if tl.startswith("zh") else v, members) for t, v in fix.items()}
+    if host and tl.startswith("zh"):
+        ms = [host, *others]
+        kn = [w for m in ms for w in member_words(m)]
+        fix = {t: host_official(unify_names(strip_guess(v, src_text, kn), ms, skip=src_text), host, others, src_text) for t, v in fix.items()}
+    r.update(map_str(part, lambda t: fix.get(t, t)))
+    return r
+
+
+CHECK_SCHEMA = {"type": "object", "required": ["fixes"], "properties": {"fixes": {"type": "array", "items": {
+    "type": "object", "required": ["n", "time", "why", "text"], "properties": {
+        "n": {"type": "integer"}, "time": {"type": "string"}, "why": {"type": "string"}, "text": {"type": "string"}}}}}}
+
+
+def check_facts(r, ai, src_text, members, log=print):
+    """多人連動:拿摘要、重點、主題逐條對照時間軸,主詞或方向寫反的改掉(誰做的、誰對誰)。改了哪些記在 r["checked"]"""
+    slots = []  # (讀, 寫) 每一條文字
+    paras = [p for p in re.split(r"\n+", r.get("overview") or "") if p.strip()]
+    themes = r.get("themes") or []
+    tp = [[p for p in re.split(r"\n+", t["text"]) if p.strip()] for t in themes]
+    for lst in [paras, r["keypoints"]] + tp: slots += [(lst, i) for i in range(len(lst))]
+    for k in ("events", "daily"): slots += [(x, "text") for x in r.get(k) or [] if x.get("text")]
+    names, done = [m["name"] for m in members], []
+    mask = lambda t: re.sub("|".join(map(re.escape, names)), "\u25cb", t)  # 只是人名對調的不算改寫太多
+    slots = [s for s in slots if any(n in s[0][s[1]] for n in names)]
+    if not slots: return r
+    log(f"對照時間軸,檢查 {len(slots)} 條內容的人物與方向...")
+    sys_ = ("你是校對。上面是一場多人直播的內容時間軸,下面是依它寫成的摘要(每條有編號)。逐條檢查摘要跟時間軸有沒有矛盾,只看這幾種:\n"
+            "- 主詞錯:A 做的、說的事寫成 B\n- 方向反了:A 對 B 做的(送禮、稱讚、點火、邀請)寫成 B 對 A\n- 結果、數字、日期跟時間軸相反或不同\n"
+            f"成員:{'、'.join(names)}\n"
+            "只列出真的矛盾、而且時間軸裡找得到根據的:n 是編號,time 是時間軸裡根據的時間(照抄),why 用一句話說明哪裡矛盾,"
+            "text 是改好的整條內容(只改錯的地方,其他一字不動)。時間軸沒寫到、寫得比較簡略、用詞不同都不算錯。沒有矛盾就輸出 {\"fixes\":[]}。\n"
+            '只輸出 JSON:{"fixes":[{"n":3,"time":"1:08:06","why":"…","text":"…"}]}')
+    last = max([parse_hms(t) for t in re.findall(r"^\d+:\d\d:\d\d-(\d+:\d\d:\d\d)", src_text, re.M)] or [1e9])  # 時間軸的結尾
+    mt = min(1800, int((ai.n_ctx() or 99999) * 0.3))
+    groups, g, n = [], [], 0
+    for s in slots:
+        l = len(s[0][s[1]])
+        if g and n + l > min(1500, mt): groups.append(g); g, n = [], 0
+        g.append(s); n += l
+    if g: groups.append(g)
+    for g in groups:
+        body = "\n".join(f"{i}. {s[0][s[1]]}" for i, s in enumerate(g, 1))
+        room = max(400, ai.prompt_budget(mt, 30000) - len(body) - max(0, len(sys_) - 500))
+        try:
+            o = ai.chat_json(sys_, "【內容時間軸】\n" + fit_rows(src_text.split("\n"), room) + "\n\n【摘要】\n" + body,
+                             lambda o: isinstance(o.get("fixes"), list), temperature=0.1, max_tokens=mt, schema=CHECK_SCHEMA)
+        except AIError as e:
+            if ai.cancel and ai.cancel.is_set(): raise
+            log(f"對照檢查失敗({e}),略過這部分"); continue
+        for x in o["fixes"]:
+            if not isinstance(x, dict): continue
+            try: i = int(x.get("n") or 0)
+            except (TypeError, ValueError): continue
+            if not 1 <= i <= len(g): continue
+            box, key = g[i - 1]
+            old, new = box[key], to_official(unify_names(re.sub(r"^\s*\d+\.\s*", "", str(x.get("text") or "")).strip(), members), members)
+            t = re.search(r"\d+:\d\d:\d\d", str(x.get("time") or ""))
+            # 沒有根據的時間、改寫太多(不只是改錯的地方)、混進其他語言 → 不採用
+            if not new or new == old or not t or parse_hms(t.group(0)) > last \
+                    or difflib.SequenceMatcher(None, mask(old), mask(new), autojunk=False).ratio() < 0.6 or ja_heavy(new, names) and not ja_heavy(old, names): continue
+            box[key] = new; done.append(dict(time=t.group(0), old=old, new=new, why=str(x.get("why") or "")))
+    r["overview"] = "\n".join(paras)
+    for t, p in zip(themes, tp): t["text"] = "\n".join(p)
+    r["checked"] = done
+    if done:
+        log(f"改了 {len(done)} 條寫反或寫錯人的內容")
+        for x in done[:6]: log(f"  {x['time']} {x['why'][:60]}")
+    return r
+
+
+def dict_owner_warn(dict_path, files, c=None):
+    """修正字典看起來是別人的(字典名稱是人名,但這些檔案的標題、資料夾、成員都沒有這個人)→ 回傳說明,沒問題回傳空字串"""
+    if not dict_path: return ""
+    stem = os.path.splitext(os.path.basename(dict_path))[0]
+    names = [gnorm(x) for x in known_names(dict_path)] + [gnorm(ch.get("name") or "") for ch in term_channels(load_terms(dict_path))]
+    own = [w for w in host_aliases(stem) if len(w) >= 2]
+    if not any(gnorm(w) in n for w in own for n in names if n): return ""  # 字典名稱不是裡面的人名(通用字典)→ 不檢查
+    bad = []
+    TAG_SKIP["on"] = len(files) > 3  # 檔案很多時不逐一打開讀標籤(讀過的照用)
+    for f in files:
+        m = stream_meta([f] if f.lower().endswith(".srt") else [], None if f.lower().endswith(".srt") else f)
+        head = gnorm(" ".join(m["titles"] + m["channels"] + [os.path.dirname(os.path.abspath(f)), stream_desc([f])]))
+        if any(gnorm(w) in head for w in own): continue
+        known, cands = detect_members([f] if f.lower().endswith(".srt") else [], f)
+        who = [x["name"] for x in known] + cands or ([host_from([], f)[0]] if host_from([], f)[0] else [])
+        if who: bad.append((os.path.basename(f), who))  # 看得出是別人的直播才提醒
+    TAG_SKIP["on"] = False
+    if not bad: return ""
+    return (f"目前的修正字典是「{stem}」,但{'這個檔案' if len(bad) == 1 else f'其中 {len(bad)} 個檔案'}看起來是別人的直播:\n\n"
+            + "\n".join(f"• {n[:50]}\n  ({'、'.join(w[:5])})" for n, w in bad[:4]) + ("\n…" if len(bad) > 4 else "")
+            + "\n\n用錯字典時,AI 校正會把人名改成另一個人。")
 
 
 # ---- 整理:摘要、重點、YouTube 章節、字典建議(長字幕分段整理再合併) ----
@@ -6363,7 +8049,7 @@ SUM_DETAIL = {'brief': {'label': '簡短',
               'mapTok': 3000,
               'ovTok': 3500,
               'thTok': 6000}}
-SUM_LAYOUTS = {'full': '完整版(整體摘要、內容時間軸、主題分析、整體觀察)', 'compact': '精簡版(整體摘要、內容時間軸)'}
+SUM_LAYOUTS = {'full': '完整版(重點表、近期安排、主題、語錄、時間軸)', 'compact': '精簡版(整體摘要、內容時間軸)'}
 SUM_NOTES = ('注意:\n'
  '- 字幕是語音辨識結果,可能有同音字、人名寫錯、同一個名詞前後寫法不一致;依前後文理解意思,寫出正確的內容。\n'
  '- 行首有「?」的句子很可能是辨識錯誤或雜訊,不要採用,也不要把裡面的名詞寫進主題或摘要。\n'
@@ -6544,11 +8230,15 @@ def sum_build_prompt(kind, o):
             "names": "- 已知專有名詞(正確寫法):" + "、".join(names) if names else ""}
     s = re.sub(r"\{(lang|part|total|sections|secLen|overview|keypoints|themes|obs|names)\}", lambda m: vals[m.group(1)], tpl)
     s = re.sub(r"\n{3,}", "\n\n", s).strip()
-    s += "\n\n" + sum_style(kind, o.get("host") or "", o.get("aliases"))
+    multi = o.get("members")
+    if multi is not None: s += "\n\n" + sum_style_multi(kind, multi, o.get("more"))
+    else: s += "\n\n" + sum_style(kind, o.get("host") or "", o.get("aliases"), o.get("others") or ())
     if kind == "map" and o.get("known_songs"):  # 匯入的歌單:這段裡的歌以此為準
         s += "\n\n這段的歌單(已確認,曲名與原唱一律以此為準,不要改寫、不要另外猜):\n" + "\n".join(
             f"- {x['start']} {x['title']}" + (f" / {x['artist']}" if x.get("artist") else "") for x in o["known_songs"])
     if kind != "condense" and o.get("type"): s += "\n\n直播類型:" + sum_type_note(o["type"], o.get("game"))
+    if multi is not None:  # 預設提示詞裡的「主播」換成「成員」(寫作要求裡說明規則的那幾句除外)
+        s = re.sub(r"(?<!單一的)(?<!用「)主播", "成員", s)
     if o.get("gloss"):  # 這段裡出現的專有名詞(遊戲名詞、術語表)
         s += "\n\n專有名詞的譯名(字幕裡出現這些原文時,用右邊的譯名):\n" + "\n".join(f"- {a} => {b}" for a, b in o["gloss"])
     if kind != "condense" and str(o.get("extra") or "").strip(): s += "\n\n補充要求:\n" + str(o["extra"]).strip()
@@ -6582,7 +8272,7 @@ def sum_plan(ai, c):
         chunk = max(800, min(chunk, int((n - 1200 - map_t) * 0.8)))
         red = max(1500, int((n - 1200 - th_t) * 0.8))
     custom = {"map": c.get("sum_p_map") or "", "overview": c.get("sum_p_overview") or "", "themes": c.get("sum_p_themes") or ""}
-    return dict(preset=preset, detail=detail, layout=layout, chunk=chunk, map_t=map_t, ov_t=ov_t, th_t=th_t, red=red,
+    return dict(preset=preset, detail=detail, layout=layout, chunk=chunk, fact_t=min(2600, int(n * 0.3)) if n else 2600, map_t=map_t, ov_t=ov_t, th_t=th_t, red=red,
                 custom=custom, extra=c.get("sum_extra") or "")
 
 
@@ -6759,6 +8449,8 @@ def stream_title(srts, src=None):
             except (OSError, ValueError):
                 pass
         out += [os.path.basename(b), os.path.basename(os.path.dirname(os.path.abspath(p)))]
+    t = tags_of(srts, src)
+    out += [t.get("title", ""), t.get("channel", "")]
     seen = []
     for x in out:
         if x and x not in seen: seen.append(x)
@@ -6766,7 +8458,7 @@ def stream_title(srts, src=None):
 
 
 def stream_meta(srts, src=None):
-    """yt-dlp 的 .info.json:影片標題與頻道名稱(找不到就空)"""
+    """影片標題與頻道名稱:yt-dlp 的 .info.json,沒有就讀影音檔的標籤(找不到就空)"""
     titles, chans = [], []
     for p in [x for x in list(srts) + [src] if x]:
         b = sub_base(p) if p.lower().endswith((".srt", ".txt", ".json")) else os.path.splitext(p)[0]
@@ -6777,6 +8469,10 @@ def stream_meta(srts, src=None):
             except (OSError, ValueError):
                 pass
         titles.append(os.path.basename(b))
+    if not any(chans):  # 沒有 .info.json:讀影音檔裡的標籤
+        t = tags_of(srts, src)
+        if t.get("title") and gnorm(t["title"]) not in map(gnorm, titles): titles.insert(0, t["title"])
+        if t.get("channel"): chans.append(t["channel"])
     return dict(titles=[x for x in titles if x], channels=[x for x in chans if x])
 
 
@@ -6788,10 +8484,181 @@ def host_from(srts, src=None):
     m_ = stream_meta(srts, src)
     for t in m_["titles"]:
         for m in HOST_RE.finditer(t):
-            n = re.sub(r"-[\w-]{11}$", "", m.group(1)).strip(" ・-")  # 檔名最後的 YouTube 影片 ID
+            n = split_id(m.group(1))[0].strip(" ・-")  # 檔名最後的 YouTube 影片 ID
             if re.search(r"[\u3040-\u9fff]", n.split(" ")[0]): n = re.split(r"\s+(?=[A-Za-z])", n)[0]  # 「名前 Karaoke」只取名字
             if 2 <= len(n) <= 20 and not re.search(r"vol\.?\s*\d|#|\d{3,}", n, re.I): return n, "標題"
-    return (m_["channels"][0], "頻道名稱") if m_["channels"] else ("", "")
+    return (clean_chan(m_["channels"][0]), "頻道名稱") if m_["channels"] else ("", "")
+
+
+def clean_chan(n):
+    """頻道名稱 → 名字:「YOSHIKA⁂Ch. 」→ YOSHIKA⁂、「○○ Channel」→ ○○"""
+    n = (n or "").strip()
+    m = re.match(r".+?(?<![A-Za-z])Ch\.\s*([\u3040-\u9fff][^\s/|]+)$", n)  # 「Berry Ch. 苺咲べりぃ」→ 後面的日文名字
+    if m: return m.group(1)
+    t = re.sub(r"\s*(?:(?<![A-Za-z])Ch\.(?:\s.*)?|(?<![A-Za-z])ch|(?<![A-Za-z])Channel|チャンネル|ちゃんねる)\s*$", "", n, flags=re.I)
+    t = re.split(r"\s*[/\uff0f|\uff5c\u3010]\s*", t)[0].strip()
+    return t if len(t) >= 2 else n
+
+
+def name_core(n):
+    """名字去掉裝飾符號:よしか⁂ → よしか"""
+    return re.sub(r"[^\w\u30fb]", "", n or "")
+
+
+def find_member(name, ms=None):
+    """成員表裡是不是有這個人:本名、暱稱,或讀音一樣(YOSHIKA⁂ = よしか⁂)"""
+    g, r = gnorm(name_core(name)), romaji(name_core(name))
+    ms = load_members() if ms is None else ms
+    for m in ms:
+        ws = [w for w in member_words(m) if w not in m["wrong"]]
+        if g and any(g == gnorm(name_core(w)) for w in ws): return m
+    for m in ms:
+        if len(name_core(m["name"])) >= 3 and gnorm(name_core(m["name"])) in g: return m
+        if len(r) >= 4 and any(r == romaji(name_core(w)) for w in [m["name"], m["short"]] + m["nick"]): return m
+    return None
+
+
+def host_key(srts, src=None):
+    """記住主播用的鍵:頻道名稱;沒有頻道名稱時用檔名"""
+    ch = stream_meta(srts, src)["channels"]
+    return gnorm(ch[0]) if ch else "file:" + gnorm(split_id(os.path.basename(sub_base(srts[0])))[0]) if srts else ""
+
+
+def load_hosts():
+    return {k: v for k, v in (load_json(MEMBERS_PATH, {}).get("hosts") or {}).items() if k and v}
+
+
+def save_host(srts, src, name):
+    save_members(load_members(), hosts=dict(load_hosts(), **{host_key(srts, src): name}))
+
+
+def kana_alias(name, text):
+    """頻道名稱是羅馬字時,從標題、概要欄找讀音一樣的假名寫法:YOSHIKA → よしか"""
+    r, out = romaji(name_core(name)), []
+    if len(r) < 4 or not name_core(name).isascii(): return out
+    for run in set(re.findall(r"[\u3041-\u3096\u30a1-\u30fa\u30fc]{2,}", text or "")):
+        for i in range(len(run)):
+            for j in range(i + 2, min(len(run), i + 12) + 1):
+                if romaji(run[i:j]) == r and run[i:j] not in out: out.append(run[i:j])
+    return out
+
+
+def host_member(srts, src=None, manual=""):
+    """單人直播的主播:(成員資料或 None, 怎麼知道的, 要不要先請使用者確認)"""
+    ms, by = load_members(), None
+    if manual: return find_member(manual, ms) or new_member(manual), "手動指定", False
+    by = load_hosts().get(host_key(srts, src))
+    if by:
+        by = member_renames().get(by, by)
+        return next((m for m in ms if m["name"] == by), None) or new_member(by), "確認過的主播", False
+    name, how = host_from(srts, src)
+    if not name: return None, "", True
+    m = find_member(name, ms)
+    if m: return m, how, False
+    m = new_member(name)
+    m["nick"] = kana_alias(name, " ".join(stream_meta(srts, src)["titles"]) + " " + stream_desc(srts, src))
+    return m, how, how == "頻道名稱"
+
+
+def mentioned(segs, host, ms=None):
+    """成員表裡、這場字幕有提到的其他人(出現本名,或暱稱後面接著さん / ちゃん)"""
+    t, out = "\n".join(flat(s["text"]) for s in segs), []
+    for m in load_members() if ms is None else ms:
+        if host and m["name"] == host["name"]: continue
+        if m["name"] in t or any(re.search(re.escape(w) + HONOR, t) for w in member_words(m)): out.append(m)
+    return out
+
+
+def _ja_quotes(t):
+    """日文原文的引號範圍(裡面的名字不換)"""
+    return [m.span() for m in re.finditer(r"[\u300c\u300e\u300a\u3010][^\u300c-\u3011]*[\u300d\u300f\u300b\u3011]", t)
+            if len(re.findall(r"[\u3041-\u3096]", m.group(0))) >= 5]
+
+
+def host_official(text, host, others=(), src=""):
+    """單人直播:主播和提到的人,各種寫法都換成本名;跟別的字連成一個詞的(芋洗い坂よしか、よしかの食料庫)不動"""
+    if not text or not host: return text
+    al, full = {}, [m["name"] for m in [host] + list(others)]
+    hira = lambda w: "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" else c for c in w)
+    for m in [host] + list(others):  # 平假名 / 片假名兩種寫法都算(よしか = ヨシカ)
+        for w in {x for w in member_words(m) for x in ([w, to_kata(w), hira(w)] if re.fullmatch(r"[\u3041-\u3096\u30a1-\u30fc]{3,}", w) else [w])}: al[w] = "" if al.get(w, m["name"]) != m["name"] else m["name"]  # 兩個人共用的寫法不換
+    for n in full: al[n] = n
+    al = {w: n for w, n in al.items() if n}
+    pat = "|".join(re.escape(w) for w in sorted(al, key=len, reverse=True))
+    qs = _ja_quotes(text)
+
+    def sub(m):
+        w, a, b = m.group(1), m.start(), m.end(1)
+        n = al[w]
+        if n == w or any(x <= a < y for x, y in qs): return m.group(0)
+        p, q = text[a - 1:a], text[b:b + 1]
+        if re.match(r"[\u3041-\u3096\u30a1-\u30fc]", p) or re.match(r"[\u4e00-\u9fff]", p) and p + w in src: return m.group(0)
+        if not m.group(2) and (re.match(r"[\u3041-\u3096\u30a1-\u30fc]", q) or re.match(r"[\u4e00-\u9fff]", q) and w + q in src and re.search(r"[\u4e00-\u9fff]$", w)): return m.group(0)
+        if w.isascii() and (re.match(r"[A-Za-z0-9]", p) or re.match(r"[A-Za-z0-9]", q)): return m.group(0)
+        return n
+    text = re.sub(f"({pat})({HONOR}|桑|醬|酱|小姐)?", sub, text)
+    for n in full:
+        e = re.escape(n)
+        text = re.sub(e + r"\s*[\uff08(]\s*" + e + r"\s*[\uff09)]", n, text)
+    return text
+
+
+def strip_guess(text, src="", known=()):
+    """拿掉 AI 自己在名字後面加的括號猜測:天理ちゃん(天野)→ 天理ちゃん。(?) 與成員表有的名字保留"""
+    ok = {gnorm(k) for k in known if k}
+
+    def sub(m):
+        x = m.group(2).strip()
+        if gnorm(x) in ok or re.fullmatch(r"[?\uff1f]+", x) or m.group(0) in src: return m.group(0)
+        return m.group(1)
+    names = "|".join(re.escape(k) for k in sorted((k for k in known if k), key=len, reverse=True))
+    return re.sub(r"([\u3041-\u3096\u30a1-\u30fc\u4e00-\u9fff]" + HONOR + (f"|(?:{names})" if names else "")
+                  + r")\s*[\uff08(]([\u3041-\u3096\u30a1-\u30fc\u4e00-\u9fff?\uff1f・ ]{1,10})[\uff09)]", sub, text or "")
+
+
+TWO_PARTY = r"(?:見面|會面|碰面|見到|遇見|遇到|邀請|受邀|合作|聯動|連動|共演|通話|拜訪|送給|贈送|稱讚|介紹給|和|與|跟)"
+
+
+def self_pair(text, name):
+    """有沒有把主播寫成兩個人(自己和自己見面、被自己邀請)"""
+    if not name: return False
+    n = re.escape(name)
+    for s in re.split(r"[\u3002\uff01\uff1f!?\n;\uff1b]", text or ""):
+        if re.search(rf"{n}[^,\uff0c、]{{0,10}}{TWO_PARTY}[^,\uff0c、]{{0,6}}{n}", s) or re.search(rf"被{n}[^,\uff0c]{{0,8}}(?:邀請|稱讚|找)", s) and len(re.findall(n, s)) >= 2: return True
+    return False
+
+
+def fix_self(r, ai, host, refs, tln, keep=(), log=print):
+    """把主播寫成兩個人的句子請 AI 對照根據改寫;改不好就把第二個名字換成「對方」。refs(slot 的時間)→ 根據"""
+    n, slots = host["name"], []
+    for x in r.get("timeline") or []: slots.append((x, "content", x.get("start", "")))
+    for t in (r.get("themes") or []) + (r.get("events") or []) + (r.get("daily") or []): slots.append((t, "text", t.get("time", "")))
+    for v in (r.get("facts") or {}).values(): slots += [(x, "text", x.get("time", "")) for x in v]
+    if r.get("overview"): slots.append((r, "overview", ""))
+    slots += [(r["keypoints"], i, "") for i in range(len(r.get("keypoints") or []))]
+    slots = [s for s in slots if self_pair(s[0][s[1]], n)]
+    if not slots: return r
+    log(f"有 {len(slots)} 處把主播寫成兩個人,對照字幕改寫...")
+    sys_ = (f"下面是一段直播整理。主播是「{n}」({'、'.join(w for w in member_words(host) if w != n) or '沒有其他稱呼'} 都是同一個人),"
+            "這段卻把主播寫成兩個人(自己和自己見面、被自己邀請之類)。原因通常是主播用名字自稱,或名字被語音辨識聽錯。\n"
+            f"依附上的根據改寫成正確的內容:真正的對象有寫出來就用那個名字,看不出是誰就寫「對方」;其他內容不要改。全部用{tln}寫。\n"
+            '只輸出 JSON:{"1":"改寫後的整段"}')
+    for box, key, t in slots:
+        old, new = box[key], ""
+        try:
+            o = ai.chat_json(sys_, f"【根據】\n{refs(t)}\n\n【要改的段落】\n1. {old}", lambda o: tr_list(o, 1) is not None, temperature=0.1,
+                             max_tokens=max(800, len(old) * 3), schema=tr_schema(1))
+            new = host_official(re.sub(r"^\s*1\.\s*", "", tr_list(o, 1)[0]).strip(), host)
+        except AIError as e:
+            if ai.cancel and ai.cancel.is_set(): raise
+        if not new or self_pair(new, n) or foreign(new, keep) or not 0.4 < len(new) / max(len(old), 1) < 1.6:
+            out = []
+            for s in re.split(r"(?<=[\u3002\uff01\uff1f!?\n;\uff1b])", old):
+                if self_pair(s, n): a, b = s.split(n, 1); s = a + n + b.replace(n, "對方")
+                out.append(s)
+            new = "".join(out)
+        box[key] = new
+    return r
 
 
 def host_aliases(name):
@@ -6801,6 +8668,8 @@ def host_aliases(name):
     if m: out.append(m.group(2))
     parts = re.split(r"[\s\u30fb\uff65]+", name or "")
     if len(parts) > 1 and len(parts[-1]) >= 2: out.append(parts[-1])
+    t = re.sub(r"[^\w\s]+$", "", name or "")  # よしか⁂ → よしか
+    if len(t) >= 2: out.append(t)
     return list(dict.fromkeys(out))
 
 
@@ -6832,7 +8701,7 @@ def merge_terms(first, rest):
     return list(first) + [t for t in rest if gnorm(t["src"]) not in seen]
 
 
-def sum_context(ai, srts, segs, c, dict_path, src=None, chan=None, log=print):
+def sum_context(ai, srts, segs, c, dict_path, src=None, chan=None, log=print, col=None):
     """整理前先決定直播類型與要用的專有名詞:手動指定 > 標題 / 檔名關鍵字 > AI 看字幕判斷;
     遊戲實況再找遊戲名詞檔裡那個遊戲的名詞。回傳 dict(type, game, how, title, terms, game_known)"""
     title = stream_title(srts, src)
@@ -6855,15 +8724,25 @@ def sum_context(ai, srts, segs, c, dict_path, src=None, chan=None, log=print):
     host, host_how = (c.get("sum_host") or "").strip(), "手動指定"
     if not host:
         host, host_how = next((ch["name"] for ch in term_channels(tm) if ch.get("name") and chan_hit(ch, chan)), ""), "頻道區段"
-    if not host: host, host_how = host_from(srts, src)
+    hm = None
+    if not (col or collab_info(srts, c, src))["on"]:
+        if host: hm = find_member(host) or new_member(host)
+        else: hm, host_how, _ = host_member(srts, src)
+        host = hm["name"] if hm else ""
     allt = active_terms(tm + [dict(src=a, dst=b, note="") for a, b in load_glossary()], chan)
     terms = merge_terms(gsec["terms"], allt) if gsec else allt
     if gsec: game = gsec["name"]
     log(f"直播類型:{SUM_TYPES[typ]}" + (f"「{game}」" if game else "") + f"({how})"
         + (f",遊戲名詞 {len(gsec['terms'])} 條" if gsec else ",還沒有這個遊戲的遊戲名詞" if typ == "game" and game else ""))
-    if host: log(f"主播:{host}({host_how})")
-    return dict(type=typ, game=game, how=how, title=title, terms=terms, game_known=bool(gsec), host=host,
-                aliases=host_aliases(host), setlist=load_setlist(srts[0]))
+    col = col or collab_info(srts, c, src)
+    if col["on"]:  # 多人連動:沒有單一主播,改用成員名單
+        log("成員:" + ("、".join(m["name"] for m in col["members"]) or "(不知道名字)"))
+        host = ""
+    oth = mentioned(segs, hm) if hm else []
+    if host: log(f"主播:{host}({host_how})" + (";提到的人:" + "、".join(m["name"] for m in oth) if oth else ""))
+    elif not col["on"]: log("還不知道主播是誰(標題與音檔標籤都看不出來),可以在整理視窗按「主播與人名...」確認")
+    return dict(collab=col if col["on"] else None, type=typ, game=game, how=how, title=title, terms=terms, game_known=bool(gsec), host=host,
+                aliases=member_words(hm) if hm else host_aliases(host), host_m=hm, others=oth, setlist=load_setlist(srts[0]))
 
 
 # 寫作要求(所有提示詞都會加上,自訂提示詞也一樣):人稱統一、細節寫實際名稱、提煉想法與價值觀
@@ -6889,12 +8768,34 @@ SUM_STYLE = {
     "condense": "- 主播的想法、價值觀與背後的考量要保留下來;突發事件、具體金額、數量與作品 / 活動名稱也要保留。"}
 
 
-def sum_style(kind, host="", aliases=None):
+SUM_STYLE_MULTI = ("- 這是{n}一起的多人直播,沒有單一的主播。內容、標題都寫出是哪一位做的、說的,一律用本名;不要用「主播」稱呼任何人,也不要用第一人稱寫;"
+                   "觀眾一律稱「聊天室」或「觀眾」。\n{table}"
+                   "- 字幕行首有「名字:」的,就是那個人說的話,句子裡的「私」「自分」指他自己。行首沒有名字表示不確定是誰說的:"
+                   "內容重要時寫「有人」或「成員們」,不要猜是誰。\n"
+                   "- 話裡叫到或談到某個人的名字時,說話的多半是別人(用自己名字自稱的除外);不要把被談到的人寫成說話的人。\n"
+                   "- 送禮、邀請、稱讚、提問等有對象的事,要分清楚是誰對誰做的;字幕看不出方向時就不要寫是誰。\n"
+                   "- 對照表裡沒有的名字是其他人,照字幕的寫法寫,不要歸給成員。\n")
+
+
+def sum_style_multi(kind, members, more=False):
+    rows = "".join(f"  - {m['name']}:字幕裡的{'、'.join('「' + w + '」' for w in member_words(m) if w != m['name'])}都是他\n" for m in members)
+    s = SUM_STYLE_MULTI.replace("{n}", ("、".join(m["name"] for m in members) + ("和其他成員(名單還沒確認)" if more else "")) if members else "好幾位成員").replace(
+        "{table}", "- 成員與稱呼對照(同一個人,不要寫成好幾個人):\n" + rows if rows else "")
+    return "寫作要求:\n" + s + SUM_STYLE_BASE.split("\n")[-1] + "\n" + SUM_STYLE.get(kind, "")
+
+
+NAME_NOTE = ("- 人名照字幕的寫法寫,不要在名字後面加括號猜本名或別名,也不要翻譯人名。\n"
+             "- 主播念出來的留言、超級留言、棉花糖是觀眾的事(例如觀眾的家人、工作、生病、會員月數),要寫明是觀眾說的,不要寫成主播的經歷。\n")
+
+
+def sum_style(kind, host="", aliases=None, others=()):
     al = [a for a in (aliases or [host]) if a]
     anchor = (f"主播是「{host}」;字幕裡出現{'、'.join('「' + a + '」' for a in al)}都是主播本人"
-              "(VTuber 常用自己的名字自稱,例如「" + al[-1] + "は~」= 主播自己),不要寫成另一個人。") if host else \
+              "(VTuber 常用自己的名字自稱,例如「" + al[-1] + "は~」= 主播自己),不要寫成另一個人;"
+              f"不可以寫出「{host}和{host}見面」「被{host}邀請」這種自己對自己的句子,對方是誰看不出來就寫「對方」。") if host else \
         "VTuber 常用自己的名字自稱,字幕裡主播的名字通常就是主播本人,不要寫成另一個人。"
-    return "寫作要求:\n" + SUM_STYLE_BASE.replace("{host}", f"用「{host}」" if host else "知道名字就用名字,不知道就用「主播」") \
+    ot = "".join(f"- 字幕裡的{'、'.join('「' + w + '」' for w in member_words(m) if w != m['name'])}是「{m['name']}」。\n" for m in others)
+    return "寫作要求:\n" + ot + NAME_NOTE + SUM_STYLE_BASE.replace("{host}", f"用「{host}」" if host else "知道名字就用名字,不知道就用「主播」") \
         .replace("{anchor}", anchor) + "\n" + SUM_STYLE.get(kind, "")
 
 
@@ -6975,7 +8876,7 @@ def video_id_of(srt, src=None):
                 pass
         m = re.search(r"(?:^|[-_ \[(])([\w-]{11})(?:[\])]|$)", os.path.basename(b))
         if m and re.search(r"[A-Za-z]", m.group(1)) and re.search(r"\d|[-_]", m.group(1)): return m.group(1)
-    return ""
+    return tags_of([srt] if srt else [], src).get("id", "")
 
 
 def setlist_candidates(info, min_songs=3):
@@ -7004,6 +8905,102 @@ def fetch_setlist_candidates(vid, dl_set=None, timeout=240):
         err = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
         raise RuntimeError("yt-dlp 失敗:" + (err[-1] if err else f"結束碼 {r.returncode}"))
     return setlist_candidates(json.loads(r.stdout.decode("utf-8", "replace")))
+
+
+def fetch_profile(vid, dl_set=None, log=print, n=100, timeout=120):
+    """用 yt-dlp 查這部影片的概要欄,以及頻道簡介與近期影片標題(只送出影片 / 頻道網址);回傳 dict(channel, url, desc, titles)"""
+    base = ytdlp_cmd(dl_set)
+    if not base: raise RuntimeError("找不到 yt-dlp(請按主視窗的「安裝 / 修復環境」)")
+
+    def ask(*a):
+        r = subprocess.run(base + ["-J", "--skip-download", "--no-warnings", "--encoding", "utf-8", *a[:-1]] + cookie_args(dl_set) + [a[-1]],
+                           capture_output=True, timeout=timeout, env=ytdlp_env(dl_set), creationflags=NOWIN)
+        if r.returncode != 0:
+            e = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError(e[-1] if e else f"結束碼 {r.returncode}")
+        return json.loads(r.stdout.decode("utf-8", "replace"))
+    out, err = dict(channel="", url="", desc="", titles=[]), ""
+    log("查影片資料...")
+    w = f"https://www.youtube.com/watch?v={vid}"
+    try:
+        j = ask(w)
+        out.update(channel=j.get("channel") or j.get("uploader") or "", url=j.get("channel_url") or j.get("uploader_url") or "", desc=j.get("description") or "")
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:  # 會員限定、已刪除:至少問出是哪個頻道
+        err = str(e)
+        try:
+            j = http_json("https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(w, safe=""), timeout=15)
+            out.update(channel=j.get("author_name") or "", url=j.get("author_url") or "")
+        except Exception: pass
+    if not re.match(r"https://(?:www\.)?youtube\.com/", out["url"]): raise RuntimeError(err or "查不到這部影片的頻道")
+    for tab in ("streams", "videos"):
+        log(f"查頻道的近期影片標題({'直播' if tab == 'streams' else '影片'})...")
+        try:
+            j = ask("--flat-playlist", "--playlist-end", str(n), out["url"].rstrip("/") + "/" + tab)
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError): continue
+        out["titles"] += [x["title"] for x in j.get("entries") or [] if isinstance(x, dict) and x.get("title")]
+        if j.get("description") and j["description"] not in out["desc"]: out["desc"] += "\n" + j["description"]
+    return out
+
+
+def profile_match(word, kana, prof):
+    """字幕裡的稱呼(天理,讀音テンリ)→ 頻道資料裡的完整名字(巫てんり)與出處;找不到回傳 ("", "")"""
+    cnt = {}
+    for t in (prof.get("titles") or []) + [prof.get("desc") or ""]:
+        for p in re.split(r"[^\w\u30fb]|_", t):
+            for x in {p, *re.split(r"(?:コラボ|さん|ちゃん|くん|様|先輩|ちゃんねる|チャンネル)", p)}:
+                if not 2 <= len(x) <= 14 or GENERIC_PART.search(x): continue
+                if word in x or len(kana) >= 3 and to_kata(x).endswith(kana):
+                    c = cnt.setdefault(x, [0, t]); c[0] += 1
+    if not cnt: return "", ""
+    x = max(cnt, key=lambda k: (cnt[k][0], len(k)))
+    return x, cnt[x][1][:80]
+
+
+def host_cands(segs, host, prof=None, log=print):
+    """確認主播與人名用:[dict(w, n, ex, at, who, why)]。who = "主播" / 其他人的本名 / 空白(不知道)"""
+    prof, ms = prof or {}, load_members()
+    texts = [flat(s["text"]) for s in segs]
+    rd = readings(texts, log) or [[] for _ in texts]
+    cnt, common = {}, set()  # 詞 → [次數, 例句, 段落, 讀音, 後面有沒有さん / ちゃん]
+    for i, (t, tk) in enumerate(zip(texts, rd)):
+        ws = {}
+        common |= {x[0] for x in tk if x[1] and x[3] != "固有名詞"}  # 店長、先輩 這類一般名詞
+        for x in tk:
+            if x[3] == "固有名詞" and len(x[0]) >= 2: ws[x[0]] = x[1] or (to_kata(x[0]) if not re.search(r"[\u3400-\u9fff]", x[0]) else "")
+        for w in KATA_RE.findall(t): ws.setdefault(w, w)
+        hon = {m.group(1) for m in NAME_CAND_RE.finditer(t)}
+        for w in hon:
+            j = "".join(x[1] or to_kata(x[0]) for x in tk if x[0] in w) if tk else ""
+            ws.setdefault(w, j if j and not re.search(r"[\u3400-\u9fff]", j) else to_kata(w) if not re.search(r"[\u3400-\u9fff]", w) else "")
+        for m in re.finditer(r"[\u3041-\u3096]{2,6}", t):  # 平假名的主播名字常黏在句子裡
+            for k in {to_kata(name_core(x)) for x in member_words(host)} if host else ():
+                g = to_kata(m.group(0))
+                for a in range(len(g) - len(k) + 1):
+                    y = g[a:a + len(k)]
+                    if len(k) >= 3 and y != k and sum(p == q for p, q in zip(y, k)) == len(k) - 1 and y[-1] == k[-1]: ws.setdefault(m.group(0)[a:a + len(k)], y)
+        for w, k in ws.items():
+            c = cnt.setdefault(w, [0, t, i, k, 0]); c[0] += 1; c[4] += w in hon
+            if len(t) > len(c[1]) and len(t) <= 40: c[1], c[2] = t, i
+    hk = {to_kata(name_core(x)) for x in member_words(host) if not re.search(r"[\u3400-\u9fffA-Za-z]", name_core(x))} if host else set()
+    have = {gnorm(w) for w in member_words(host)} if host else set()
+    out = []
+    for w, (n, ex, i, k, hon) in cnt.items():
+        if gnorm(w) in have or to_kata(w) in hk: continue
+        sim = max((difflib.SequenceMatcher(None, k, h, autojunk=False).ratio() for h in hk if h), default=0) if k else 0
+        if any(len(k) == len(h) >= 3 and sum(p != q for p, q in zip(k, h)) == 1 for h in hk): sim = max(sim, 0.8)  # ユシカ / ヨシカ:只差一個音
+        row = dict(w=w, n=n, ex=ex[:60], at=i, who="", why="")
+        m = next((m for m in ms if (not host or m["name"] != host["name"]) and gnorm(w) in map(gnorm, member_words(m))), None)
+        if m: row.update(who=m["name"], why="成員表")
+        elif sim >= 0.8: row.update(who="主播", why=f"讀音很像({k})")
+        elif sim >= 0.57 and (n >= 2 or hon): row.update(why=f"讀音有點像主播({k}),請聽聽看")
+        elif hon >= 2 or hon and n >= 3:
+            p, at = profile_match(w, k, prof)
+            if p: row.update(who=p, why="頻道標題:" + at)
+            elif w in common: continue
+        else: continue
+        out.append(row)
+    rank = lambda x: (0 if x["who"] == "主播" else 1 if x["why"].startswith("讀音有點") else 2 if x["who"] else 3, -x["n"])
+    return sorted(out, key=rank)[:60]
 
 
 def setlist_lines(st):
@@ -7056,7 +9053,7 @@ def build_setlist(maps, ranges, timeline, end_sec):
 
 
 UNCLEAR_RE = re.compile(r"([^\s\"\u3001,\uff0c\u3002:\uff1a;\uff1b!\uff01?\uff1f()\uff08\uff09\u300c\u300d\u300e\u300f\u3010\u3011\[\]/|]{1,24})[(\uff08][?\uff1f][)\uff09]")
-TODO_KIND = {"setlist": "歌單", "song": "歌曲", "game": "遊戲名詞", "unclear": "聽不清楚的名稱"}
+TODO_KIND = {"host": "主播", "fix": "AI 校正建議", "member": "成員名單", "voice": "聲音樣本", "setlist": "歌單", "song": "歌曲", "game": "遊戲名詞", "unclear": "聽不清楚的名稱"}
 
 
 def song_unknown(title):
@@ -7074,9 +9071,14 @@ def summary_unclear(r):
     return out
 
 
-def summary_todos(r, c, dict_path, srt=None):
-    """待補清單:還沒確認的歌單、歌詞資料夾沒有的歌、還沒有遊戲名詞的遊戲、聽不清楚的名稱"""
-    items = []
+def summary_todos(r, c, dict_path, srt=None, src=None):
+    """待補清單:多人連動的成員與聲音樣本、還沒確認的歌單、歌詞資料夾沒有的歌、還沒有遊戲名詞的遊戲、聽不清楚的名稱"""
+    items = collab_todos(srt, c, src or find_media(srt)) if srt else []
+    if srt and r and not collab_info([srt], c, src or find_media(srt))["on"]:
+        m, _, ask = host_member([srt], src or find_media(srt), r.get("host_set") or "")
+        if ask: items.append(dict(kind="host", text=(f"主播目前寫成「{m['name']}」(依頻道名稱),還沒確認" if m else "還不知道主播是誰") + ":確認後按「重新整理」"))
+    n = len(load_json(aifix_path(srt), {}).get("items") or []) if srt else 0
+    if n: items.append(dict(kind="fix", text=f"AI 校正有 {n} 條建議還沒確認:可以邊聽邊決定要不要採用"))
     if srt and r.get("setlist") and not r.get("setlist_import") and not os.path.exists(setlist_path(srt)):
         items.append(dict(kind="setlist", text=f"歌單是 AI 判斷的({len(r['setlist'])} 首),還沒確認:曲名、原唱、開始 / 結束時間"
                                                "可以一次修改,或從留言 / 概要欄找"))
@@ -7143,7 +9145,7 @@ def game_scan(ai, segs, game, have, tl="zh-TW", log=print):
     return sorted(out, key=lambda e: -e["n"])
 
 
-# ---- 歌詞補回字幕:歌詞資料夾(曲名.txt / .lrc)找歌詞,逐句對齊到唱的時間 ----
+# ---- 歌詞補回字幕:歌詞資料夾(歌手 - 歌名.txt / .lrc / .srt / .vtt / .ass)找歌詞,逐句對齊到唱的時間 ----
 def lyrics_dir(c):
     return (c.get("lyrics_dir") or "").strip() or os.path.join(APP_DIR, "lyrics")
 
@@ -7155,14 +9157,79 @@ def lyrics_norm(s):
     return "".join(ch for ch in s if not ch.isspace() and unicodedata.category(ch)[0] not in "PS")
 
 
+LYRICS_EXT = (".txt", ".lrc", ".srt", ".vtt", ".ass", ".ssa")
+_JA = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_KANA = re.compile(r"[\u3040-\u30ff]")
+
+
+def _pick_original(group, first=False):
+    """同一時間有好幾行(原文 + 羅馬拼音 / 中文翻譯)時只留原文:有假名的行優先(中文翻譯沒有假名);
+    都沒有假名時(英文、中文歌),first=True(.lrc 同一時間標記的多行,慣例是原文在前)只留第一行,否則全部留"""
+    if len(group) <= 1: return group
+    keep = [t for t in group if _KANA.search(t)]
+    if keep: return keep
+    return group[:1] if first else group
+
+
 def lyrics_lines(text):
-    """歌詞文字 → 每行一句;.lrc 的時間標記、[ar:] 之類的標頭、空行都去掉"""
+    """歌詞檔 → 每行一句(只取文字,時間不用:原曲的時間跟直播裡唱的不一樣,對齊靠比對文字)。
+    支援 .txt、.lrc(時間標記、[ar:] 標頭)、.srt / .vtt(時間軸、編號)、.ass / .ssa(只取 Dialogue,
+    去掉 {\\...} 特效標記);雙語或附羅馬拼音的檔案,同一時間只留原文那一行"""
+    text = (text or "").replace("\r\n", "\n").lstrip("\ufeff")
     out = []
-    for ln in (text or "").splitlines():
-        ln = re.sub(r"\[\d+:\d+(?:[.:]\d+)?\]", "", ln).strip()
-        if not ln or re.fullmatch(r"\[[a-z]+:.*\]", ln, re.I): continue
-        out.append(ln)
+    if re.search(r"^\[Events\]", text, re.M | re.I) or re.search(r"^Dialogue:", text, re.M):  # .ass / .ssa
+        fmt, rows = None, []
+        for ln in text.splitlines():
+            if ln.lower().startswith("format:") and fmt is None and rows == [] and "text" in ln.lower():
+                fmt = [x.strip().lower() for x in ln.split(":", 1)[1].split(",")]
+            if not ln.startswith("Dialogue:"): continue
+            parts = ln.split(":", 1)[1].split(",", (len(fmt) - 1) if fmt else 9)
+            f = dict(zip(fmt or ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"], parts))
+            t = re.sub(r"\{[^}]*\}", "", f.get("text", "")).replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+            rows.append((f.get("start", "").strip(), f.get("style", "").strip(), [x.strip() for x in t.split("\n") if x.strip()]))
+        styles = {}
+        for _, st, ls in rows: styles.setdefault(st, []).extend(ls)
+        if len(styles) > 1:  # 原文、羅馬拼音、翻譯分成不同樣式時:用假名最多的樣式
+            keep = max(styles, key=lambda k: (sum(len(_KANA.findall(x)) for x in styles[k]),
+                                              sum(len(_JA.findall(x)) for x in styles[k]), len(styles[k])))
+            rows = [r for r in rows if r[1] == keep]
+        by_time, order = {}, []
+        for st, _, ls in rows:  # 同一時間有好幾則(原文 + 翻譯)時只留原文那則;一則裡的換行(\N)都保留
+            if st not in by_time: by_time[st] = []; order.append(st)
+            by_time[st].append(ls)
+        for st in order:
+            g = by_time[st]
+            if len(g) > 1:
+                joined = _pick_original(["\n".join(x) for x in g], first=True)
+                g = [x.split("\n") for x in joined]
+            for ls in g: out += ls
+        return out
+    if re.search(r"-->", text):  # .srt / .vtt
+        for blk in re.split(r"\n\s*\n", text):
+            ls = [l.strip() for l in blk.split("\n")]
+            i = next((k for k, l in enumerate(ls) if "-->" in l), None)
+            if i is None: continue
+            body = [re.sub(r"<[^>]+>|\{[^}]*\}", "", l).strip() for l in ls[i + 1:]]
+            out += _pick_original([l for l in body if l])
+        return out
+    by_time, order = {}, []  # .lrc / .txt
+    for ln in text.splitlines():
+        tags = re.findall(r"\[(\d+:\d+(?:[.:]\d+)?)\]", ln)
+        body = re.sub(r"\[\d+:\d+(?:[.:]\d+)?\]|<\d+:\d+(?:[.:]\d+)?>", "", ln).strip()
+        if not body or re.fullmatch(r"\[[a-z]+:.*\]", body, re.I): continue
+        key = tags[0] if tags else f"#{len(order)}"
+        if key not in by_time: by_time[key] = []; order.append(key)
+        by_time[key].append(body)
+    for k in order: out += _pick_original(by_time[k], first=not k.startswith("#"))
     return out
+
+
+def read_lyrics_file(path):
+    raw = open(path, "rb").read()
+    for enc in (("utf-16",) if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else ()) + ("utf-8-sig", "cp932", "cp950"):
+        try: return lyrics_lines(raw.decode(enc))
+        except UnicodeDecodeError: continue
+    return lyrics_lines(raw.decode("utf-8", "replace"))
 
 
 def lyrics_file(folder, title, artist=""):
@@ -7174,7 +9241,7 @@ def lyrics_file(folder, title, artist=""):
     same = lambda x, y: bool(x and y) and (x == y or (min(len(x), len(y)) >= 2 and (x in y or y in x)))
     exact, title_only, other, near = [], [], [], []
     for f in sorted(os.listdir(folder)):
-        if not f.lower().endswith((".txt", ".lrc")): continue
+        if not f.lower().endswith(LYRICS_EXT): continue
         stem = os.path.splitext(f)[0]
         parts = [lyrics_norm(x) for x in re.split(r"\s+[-\u2013\uff0d]\s+", stem, 1)]
         path = os.path.join(folder, f)
@@ -7247,9 +9314,137 @@ def align_lyrics(texts, lines, max_k=3):
     return out
 
 
-def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None):
+# ---- 重點資訊:從字幕直接列出(數字、安排、目標、喜好、語錄),每一條都要附字幕原句,程式再對照字幕核對 ----
+FACT_KINDS = {"info": "重要資訊", "plan": "近期安排", "goal": "目標與願望", "like": "喜歡", "dislike": "不喜歡", "quote": "語錄"}
+FACT_CAP = {"info": 12, "plan": 10, "goal": 10, "like": 12, "dislike": 8, "quote": 6}
+FACT_SCHEMA = {"type": "object", "required": ["facts"], "properties": {"facts": {"type": "array", "items": {
+    "type": "object", "required": ["kind", "who", "item", "text", "when", "src"], "properties": {
+        "kind": {"type": "string", "enum": list(FACT_KINDS)}, "who": {"type": "string", "enum": ["host", "viewer", "other"]},
+        "item": {"type": "string"}, "text": {"type": "string"}, "when": {"type": "string"}, "src": {"type": "string"}}}}}}
+FACT_PROMPT = ("下面是一場直播的一段字幕(語音辨識結果,可能有錯字),每行開頭是時間。列出沒看直播的人最想查的具體資訊,最多 12 條,沒有就空陣列。\n"
+               "- kind:info = 重要資訊(公告、人數、金額、排名、近況);plan = 接下來的安排(直播、活動、聯動、發售);goal = 目標、願望、想做的企劃;"
+               "like / dislike = 明確說出喜歡 / 不喜歡的東西;quote = 有代表性或好笑的一句話。\n"
+               "- who:這件事是誰的。host = {host}自己;viewer = 觀眾的留言、超級留言、棉花糖裡說的事;other = 其他人。"
+               "念出來的留言是觀眾的事,不要當成主播的事。\n"
+               "- item:名稱,15 字以內。text:{lang}寫的說明,40 字以內;quote 的 text 是那句話的{lang}翻譯。when:說出口的日期或時間(例如 1 月 3 日、明年春天),沒說就空白。\n"
+               "- src:根據的字幕原句,一字不改照抄一句(不要翻譯、不要加時間)。找不到原句的不要列。\n"
+               "- 還在考慮、開玩笑、說說而已的事,text 要寫明(例如「只是玩笑」「還沒決定」),不要寫成已經確定。\n"
+               "- 「○歳おめでとう」「○ヶ月おめでとう」之類的祝賀多半是觀眾的會員月數,不是年齡或生日。{song}\n"
+               '只輸出 JSON:{"facts":[{"kind":"goal","who":"host","item":"…","text":"…","when":"","src":"…"}]}')
+KNUM = dict(zip("〇零一二三四五六七八九", (0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)))
+
+
+def num_set(t):
+    """文字裡的數字(18万8888、十八萬、1,500 都換成數值);10 以下的不管"""
+    t, out = unicodedata.normalize("NFKC", t or ""), set()
+    t = re.sub(r"(?<=[万萬億千百])\s+(?=\d)|(?<=\d)\s+(?=[万萬億千百])", "", t)  # 18 萬 1000 → 18萬1000
+    for m in re.finditer(r"[\d,.〇零一二三四五六七八九十百千万萬億亿]+", t):
+        s, tot, sec, cur = m.group(0).replace(",", ""), 0.0, 0.0, None
+        for x in re.findall(r"\d+(?:\.\d+)?|[^\d.]", s):
+            if x[0].isdigit(): cur = float(x) if cur is None else cur * 10 ** len(x) + float(x)
+            elif x in KNUM: cur = (cur or 0) * 10 + KNUM[x] if cur is not None else KNUM[x]
+            elif x in "十百千": sec += (1 if cur is None else cur) * {"十": 10, "百": 100, "千": 1000}[x]; cur = None
+            elif x in "万萬億亿": tot += (sec + (cur or 0) or 1) * (1e4 if x in "万萬" else 1e8); sec, cur = 0.0, None
+        v = tot + sec + (cur or 0)
+        if v >= 10: out.add(v)
+    return out
+
+
+def _bg(t):
+    t = to_kata(re.sub(r"[\W_]", "", unicodedata.normalize("NFKC", t or "")))
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def ground(facts, lines, year=0):
+    """對照字幕核對:(核對過的, 對不上的)。lines = [(開始秒數, 文字, 是不是可疑句)];時間一律用找到的那一句,不用 AI 寫的"""
+    ok, bad = [], []
+    bgs = [_bg(t) for _, t, _ in lines]
+    inv = {}
+    for i, b in enumerate(bgs):
+        for g in b: inv.setdefault(g, []).append(i)
+    for f in facts:
+        if not isinstance(f, dict) or f.get("kind") not in FACT_KINDS: continue
+        f = {k: re.sub(r"\s+", " ", str(f.get(k) or "")).strip() for k in ("kind", "who", "item", "text", "when", "src")}
+        if not f["item"] and not f["text"] or f["who"] == "viewer": continue
+        q, best, top = _bg(re.sub(r"^\[?[\d:]+\]?\??\s*", "", f["src"])), (0, 0, 1), 0
+        for i in {i for g in q for i in inv.get(g, ())}:
+            for a, b in ((i, i + 1), (i, i + 2), (i - 1, i + 1), (i - 1, i + 2)):
+                if a < 0 or b > len(lines): continue
+                c = len(q & set().union(*bgs[a:b])) / max(len(q), 1)
+                if c - 0.05 * (b - a - 1) > top: best, top = (c, a, b), c - 0.05 * (b - a - 1)  # 一樣像時取比較短的範圍
+        c, a, b = best
+        if len(q) < 3 or c < 0.6:
+            if f["kind"] != "quote": bad.append(dict(f, time="", why="字幕裡找不到對應的句子"))
+            continue
+        f.update(time=hms(lines[a][0]), src=" ".join(t for _, t, _ in lines[a:b]))
+        near = num_set(" / ".join(t for _, t, _ in lines[max(0, a - 6):b + 6]))
+        odd = [x for x in num_set(f["item"] + " / " + f["text"] + " / " + f["when"]) if x not in near and not (year and abs(x - year) <= 3)]
+        if f["kind"] == "quote":
+            if c >= 0.75 and not any(s for _, _, s in lines[a:b]): ok.append(f)
+        elif odd: bad.append(dict(f, why="數字和字幕對不上"))
+        elif any(s for _, _, s in lines[a:b]): bad.append(dict(f, why="那一句字幕可能聽錯"))
+        else: ok.append(f)
+    return ok, bad
+
+
+def merge_facts(fs):
+    """依種類分好,同一件事只留一條(說明比較完整的)"""
+    out = {k: [] for k in FACT_KINDS}
+    for f in fs:
+        g = out[f["kind"]]
+        hit = next((x for x in g if title_similar(x["item"], f["item"]) >= 0.8 or title_similar(x["text"], f["text"]) >= 0.85), None) if f["kind"] != "quote" \
+            else next((x for x in g if title_similar(x["src"], f["src"]) >= 0.7), None)
+        if hit is None: g.append(dict(f))
+        elif len(f["text"]) > len(hit["text"]): hit.update(f, time=hit["time"] or f["time"])
+    return out
+
+
+def merge_unsure(bad, ok=()):
+    """對不上字幕的資訊:去掉重複的、別段已經核對過的,最多列 12 條"""
+    out = []
+    bad = [f for f in bad if f["item"] and not any(title_similar(f["item"], x["item"]) >= 0.8 for x in ok)]
+    for f in bad:
+        if not any(title_similar(f["item"], x["item"]) >= 0.8 for x in out): out.append(f)
+    return out[:12]
+
+
+def pick_facts(ai, fd, log=print):
+    """太多條時請 AI 挑最重要的;失敗就平均取"""
+    over = {k: v for k, v in fd.items() if len(v) > FACT_CAP[k]}
+    if not over: return fd
+    rows = [(k, x) for k, v in over.items() for x in v][:150]
+    try:
+        o = ai.chat_json("下面是從一場直播列出的資訊。每一類挑出沒看直播的人最該知道的:" + "、".join(f"{FACT_KINDS[k]}最多 {FACT_CAP[k]} 條" for k in over)
+                         + "。內容重複的只留一條,瑣碎、看不懂的不要。只輸出 JSON,keep 是要留下的編號:{\"keep\":[1,3]}",
+                         "\n".join(f"{i}. [{FACT_KINDS[k]}] {x['item']}|{x['text']}" for i, (k, x) in enumerate(rows, 1)),
+                         lambda o: isinstance(o.get("keep"), list), temperature=0.1, max_tokens=900,
+                         schema={"type": "object", "required": ["keep"], "properties": {"keep": {"type": "array", "items": {"type": "integer"}}}})
+        keep = {i for i in o["keep"] if isinstance(i, int)}
+    except AIError:
+        if ai.cancel and ai.cancel.is_set(): raise
+        keep = set()
+    for k, v in over.items():
+        got = [x for i, (kk, x) in enumerate(rows, 1) if kk == k and i in keep][:FACT_CAP[k]]
+        fd[k] = got if len(got) >= 2 else [v[int(i * len(v) / FACT_CAP[k])] for i in range(FACT_CAP[k])]
+    return fd
+
+
+def fact_rows(r):
+    """摘要輸出用:[(區塊代號, 標題, 欄位, 列)];列的最後一欄是時間"""
+    f, out = r.get("facts") or {}, []
+    g = lambda k: f.get(k) or []
+    tail = lambda x: x["text"] + (f"({x['when']})" if x.get("when") and x["when"] not in x["text"] else "")
+    if g("info"): out.append(("info", "重點資訊", ["項目", "內容", "影片時間"], [[x["item"], tail(x), x["time"]] for x in g("info")]))
+    if g("plan"): out.append(("plan", "近期安排", ["什麼時候", "項目", "內容", "影片時間"], [[x.get("when") or "沒說", x["item"], x["text"], x["time"]] for x in g("plan")]))
+    lk = [["喜歡", x["item"], x["text"], x["time"]] for x in g("like")] + [["不喜歡", x["item"], x["text"], x["time"]] for x in g("dislike")]
+    if lk: out.append(("like", "喜歡與不喜歡", ["", "項目", "說明", "影片時間"], lk))
+    if g("goal"): out.append(("goal", "目標與願望", ["項目", "內容", "影片時間"], [[x["item"], tail(x), x["time"]] for x in g("goal")]))
+    return out
+
+
+def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None, labels=None):
     """整理一場直播:內容時間軸、整體摘要與重點、(完整版)主題分析與整體觀察;回傳可存成 .summary.json 的 dict
-    parts:合併整理時各檔案的名稱與開始時間"""
+    parts:合併整理時各檔案的名稱與開始時間;labels:多人連動時每段的說話者(不確定的是空字串)"""
     tl = TL_NAME.get(c.get("sum_tl", "zh-TW"), c.get("sum_tl", "zh-TW"))
     pl = sum_plan(ai, c)
     fixes = dict((reuse or {}).get("fixes") or {})  # 待補清單補上的正確名稱:字幕裡的寫法 → 正確名稱
@@ -7259,10 +9454,16 @@ def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None):
             for a, b in fixes.items(): t = t.replace(a, b)
             return t
         segs = [dict(s, text=fx(s["text"])) for s in segs]
+    hm, oth = (ctx or {}).get("host_m"), (ctx or {}).get("others") or []
+    if hm:  # 主播名字聽錯的寫法先換成正確的稱呼再交給 AI(只影響整理,不改字幕檔)
+        short = name_core(hm["short"]) or hm["name"]
+        segs = [dict(s) for s in segs]
+        fix_heard(segs, [dict(hm, wrong={a: b or short for a, b in hm["wrong"].items()})])
     sus = suspects(segs, names)
     stopped = lambda: ai.cancel and ai.cancel.is_set()
-    items = [(s["start"], f"[{hms(s['start'])}]{'?' if w else ''} {flat(s['text'])}", "" if w else flat(s["text"]))
-             for s, w in zip(segs, sus)]
+    multi = ((ctx or {}).get("collab") or {}).get("members") if (ctx or {}).get("collab") else None
+    items = [(s["start"], f"[{hms(s['start'])}]{'?' if w else ''} {n + ':' if n else ''}{flat(s['text'])}", "" if w else flat(s["text"]))
+             for s, w, n in zip(segs, sus, labels or [""] * len(segs))]
     end_sec = segs[-1]["end"] if segs else 0
     # 分段(記下每段字幕的時間範圍,時間軸要用)
     groups, cur, n = [], [], 0
@@ -7283,9 +9484,26 @@ def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None):
         if kind == "map" and fixes: gl += [(a, b) for a, b in fixes.items() if b in text or a in text]
         sys_ = sum_build_prompt(kind, dict(preset=pl["preset"], detail=pl["detail"], lang=tl, names=nm, extra=pl["extra"],
                                            custom=pl["custom"], type=typ, game=game, gloss=gl, host=ctx.get("host", ""),
-                                           aliases=ctx.get("aliases"), **extra))
+                                           aliases=ctx.get("aliases"), members=multi,
+                                           more=(ctx.get("collab") or {}).get("more"), others=oth, **extra))
         sc = SUM_SCHEMA_SONG_MAP if kind == "map" and song else SUM_SCHEMA_THEMES_EX if kind == "themes" else SUM_SCHEMA[kind]
-        return ai.chat_json(sys_, text, SUM_CHECK[kind], temperature=0.3, max_tokens=max_t, schema=sc)
+        return in_lang(sys_, ai.chat_json(sys_, text, SUM_CHECK[kind], temperature=0.3, max_tokens=max_t, schema=sc),
+                       lambda s2: ai.chat_json(s2, text, SUM_CHECK[kind], tries=1, temperature=0.5, max_tokens=max_t, schema=sc))
+
+    zh = c.get("sum_tl", "zh-TW").startswith("zh")
+    keepn = names + [t["src"] for t in ctx.get("terms") or []] + [w for m in [*(multi or []), *([hm] if hm else []), *oth] for w in member_words(m)]
+
+    def in_lang(sys_, o, again):
+        """每一步做完就檢查語言:有整段外文就馬上重做一次,取外文比較少的那份(還有剩的最後再翻譯)"""
+        n = sum(foreign(t, keepn) for t in all_str(o)) if zh else 0
+        if not n: return o
+        log(f"  有 {n} 段沒有用{tl}寫,重做一次...")
+        try:
+            o2 = again(sys_ + f"\n\n注意:上一次的輸出有整段英文或日文。所有內容一律用{tl}寫,不可以用英文或日文寫句子。")
+            return o2 if sum(foreign(t, keepn) for t in all_str(o2)) < n else o
+        except AIError as e:
+            if stopped() or e.conn: raise
+            return o
 
     def map_group(g, a, b, part, total, depth=0):
         """回傳 [(map 結果, (開始, 結束))];失敗時拆成兩半重試,仍失敗就在時間軸留一行說明"""
@@ -7338,6 +9556,34 @@ def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None):
             log(f"整理第 {i + 1} / {len(groups)} 段...")
             for o, r in map_group(g, *rng(i), i + 1, len(groups)):
                 maps.append(o); ranges.append(r)
+    # 重點資訊:每一段再看一次字幕,列出具體的事並對照原句核對(只有完整版)
+    facts_raw = []
+    if pl["layout"] == "full" and typ != "asmr":
+        old_f = {(x["a"], x["b"]): x["f"] for x in ((reuse or {}).get("old") or {}).get("facts_raw") or []}
+        same = {(m["a"], m["b"]): m["o"] for m in ((reuse or {}).get("old") or {}).get("maps") or []}
+        fs_ = FACT_PROMPT.replace("{host}", f"主播「{ctx['host']}」" if ctx.get("host") else "這場直播的成員" if multi is not None else "主播").replace("{lang}", tl) \
+            .replace("{song}", "唱歌的歌詞不要列。" if song else "")
+        if multi: fs_ += "\n字幕行首的「名字:」是說話的人;item 或 text 要寫出是哪一位(用本名)。成員:" + "、".join(m["name"] for m in multi)
+        for k, (o, (a, b)) in enumerate(zip(maps, ranges), 1):
+            if (a, b) in old_f and same.get((a, b)) == o: facts_raw.append(dict(a=a, b=b, f=old_f[(a, b)])); continue
+            g = [it for it in items if a <= it[0] < b or it is items[-1] and b >= end_sec]
+            if not g: continue
+            log(f"列出重點資訊 {k} / {len(maps)}...")
+            txt = "\n".join(x[1] for x in g)
+            ask = lambda s_: ai.chat_json(s_, txt, lambda o: isinstance(o.get("facts"), list), tries=1, temperature=0.2, max_tokens=pl["fact_t"], schema=FACT_SCHEMA)
+            try: facts_raw.append(dict(a=a, b=b, f=in_lang(fs_, ask(fs_), ask)["facts"]))
+            except AIError as e:
+                if stopped() or e.conn: raise
+                log(f"  這一段的重點資訊沒有列成功({e}),略過")
+    lines_ = [(s["start"], flat(s["text"]), bool(w)) for s, w in zip(segs, sus)]
+    yr = re.search(r"(20\d\d)[-./\u5e74]", str(ctx.get("title") or ""))
+    f_ok, f_bad = [], []
+    for x in facts_raw:
+        ok_, bad_ = ground(x["f"], [l for l in lines_ if x["a"] - 1 <= l[0] <= x["b"] + 1], int(yr.group(1)) if yr else datetime.date.today().year)
+        f_ok += ok_; f_bad += bad_
+    if song: f_ok = [f for f in f_ok if f["kind"] != "quote"]  # 歌回的「語錄」多半是歌詞
+    facts = pick_facts(ai, merge_facts(f_ok), log) if f_ok else {k: [] for k in FACT_KINDS}
+    if facts_raw: log(f"重點資訊:核對過 {len(f_ok)} 條,留下 {sum(map(len, facts.values()))} 條;{len(f_bad)} 條對不上字幕,列在「尚未確認」")
     timeline = build_timeline(maps, ranges, end_sec)
     if song:  # 唱歌的段落不描述歌詞:拿掉提到「歌詞」的句子(小模型常不守規則)
         for t in timeline:
@@ -7345,6 +9591,22 @@ def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None):
                 t["content"] = "".join(x for x in re.split(r"(?<=\u3002)", t["content"]) if "歌詞" not in x).strip() or "演唱"
     setlist = known_setlist(known, timeline, end_sec) if known else build_setlist(maps, ranges, timeline, end_sec) if song else []
     if setlist: log(f"歌單:{len(setlist)} 首" + ("(匯入的歌單)" if known else ""))
+    # 時間軸先清理(日文段落、外語、別名),後面的摘要、主題、圖表都是看它寫的
+    raw_text = "\n".join(flat(s["text"]) for s in segs) + "\n" + str(ctx.get("title") or "")
+    keep = [m["name"] for m in multi or []] + [t["src"] for t in ctx.get("terms") or []] + [ctx.get("host") or ""] + names
+    tidy = lambda d: clean_summary(d, ai, raw_text, keep, c.get("sum_tl", "zh-TW"), multi or (), log, hm, oth)
+    first = tidy(dict(timeline=timeline, facts=facts, unsure=merge_unsure(f_bad, f_ok)))
+    if hm and zh:  # 自己和自己見面、被自己邀請:對照那一段的字幕改寫
+        def lines_at(t):
+            t = parse_hms(t)
+            x = next((x for x in first["timeline"] if parse_hms(x["start"]) == t), None)
+            a, b = (t, parse_hms(x["end"])) if x else (t - 60, t + 60)
+            ls = [l for l in lines_ if a <= l[0] <= b]
+            ws = [w for m in [hm] + oth for w in member_words(m)] + ["ちゃん", "さん"]
+            hit = [l for l in ls if any(w in l[1] for w in ws)]
+            return "\n".join(f"[{hms(l[0])}] {l[1]}" for l in (hit if len(hit) >= 5 else ls)[:60])[:2400]
+        fix_self(first, ai, hm, lines_at, tl, keepn, log)
+    timeline, facts, unsure = first["timeline"], first["facts"], first["unsure"]
     nm = names_in(names, "\n".join(x[2] for x in items))
     # 整體摘要 / 主題分析的輸入:內容時間軸;太長放不下時先把幾段濃縮(可以多層)
     src, rnd = [f"{x['start']}-{x['end']}|{x['title']}|{x['content']}" for x in timeline], 0
@@ -7370,6 +9632,9 @@ def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None):
                 nxt.append(f"{span}|(這部分的主題)|" + ";".join(l.split("|")[1] for l in g))
         src = nxt
     src_text = "\n".join(src)
+    if any(facts.values()) and (not ai.n_ctx() or ai.n_ctx() >= 16000):  # 核對過的資訊一起給,摘要的數字與名稱才不會寫錯
+        src_text += "\n\n【已對照字幕核對的資訊,數字、名稱與「還沒決定 / 玩笑」以這裡為準】\n" + "\n".join(
+            f"- {x['item']}:{x['text']}" for k in ("info", "plan", "goal") for x in facts[k])[:1500]
     log("寫整體摘要...")
     try:
         ov = step("overview", src_text, nm, pl["ov_t"])
@@ -7386,7 +9651,7 @@ def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None):
             if stopped(): raise
             log(f"主題分析失敗({e}),略過"); partial.append("主題分析")
     sus_list = [dict(time=hms(s["start"]), start=s["start"], text=flat(s["text"]), why="、".join(w)) for s, w in zip(segs, sus) if w]
-    return dict(version=2, layout=pl["layout"], overview=str(ov.get("overview") or ""),
+    res = dict(version=2, layout=pl["layout"], overview=str(ov.get("overview") or ""),
                 keypoints=[str(k) for k in ov.get("keypoints") or [] if str(k).strip()], timeline=timeline,
                 themes=[dict(title=str(x.get("title", "")), time=str(x.get("time", "")), text=str(x.get("text", "")))
                         for x in th.get("themes") or [] if isinstance(x, dict) and x.get("title")],
@@ -7400,9 +9665,178 @@ def summarize(ai, segs, names, c, log=print, parts=None, ctx=None, reuse=None):
                 suspects=sus_list, model=ai.label(), preset=pl["preset"], detail=pl["detail"],
                 created=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), chunks=len(groups), duration=end_sec,
                 partial=partial, parts=parts or None, type=typ, game=game, type_how=ctx.get("how", ""), setlist=setlist,
-                host=ctx.get("host", ""), fixes=fixes,
+                host=ctx.get("host", ""), fixes=fixes, facts=facts, unsure=unsure, facts_raw=facts_raw, app=APP_VERSION,
                 maps=[dict(a=a, b=b, o=o) for o, (a, b) in zip(maps, ranges)],  # 各段的中間結果(補完後只重跑受影響的段落用)
                 terms_used={gnorm(t["src"]): t["dst"] for t in ctx.get("terms") or []})
+    if multi is not None: res["members"] = [m["name"] for m in multi]
+    # 收尾:簡體轉繁體、改寫日文與混入的其他語言、別名換成本名;多人連動再對照時間軸檢查誰對誰
+    tidy(res)
+    if hm and zh:
+        tl_ref = "\n".join(f"{x['start']}|{x['title']}|{x['content']}" for x in timeline)
+        fix_self(res, ai, hm, lambda t: lines_at(t) if t else fit_rows(tl_ref.split("\n"), 6000), tl, keepn, log)
+    if multi: check_facts(res, ai, "\n".join(f"{x['start']}-{x['end']}|{x['title']}|{x['content']}" for x in timeline) if rnd else src_text, multi, log)
+    if c.get("sum_visual", True) and len(timeline) >= 3:
+        try:
+            v = make_visuals(ai, timeline, tl, multi or (), log, host=ctx.get("host") or "")
+            v = tidy(dict(visuals=v))["visuals"]
+            res["visuals"] = norm_visuals(v, timeline, multi or ())
+            n = [len(res["visuals"][k]) for k in ("tables", "flows", "relations")]
+            log(f"表格 {n[0]} 個、流程圖 {n[1]} 個、關係圖 {n[2]} 個" if any(n) else "沒有適合用表格或圖呈現的內容")
+        except AIError as e:
+            if stopped(): raise
+            log(f"表格與圖失敗({e}),略過"); partial.append("表格與圖")
+    res["stats"] = sum_stats(segs, labels, multi or ())
+    n = sum(foreign(t, keepn) for t in all_str({k: res.get(k) for k in CLEAN_KEYS if k != "maps"})) if zh else 0
+    if n: partial.append(f"{n} 段仍然是外文")
+    return res
+
+
+# ---- 表格、流程圖、關係圖(AI 從時間軸挑)與統計圖(直接從字幕計算) ----
+VIS_SCHEMA = {"type": "object", "required": ["tables", "flows", "relations"], "properties": {
+    "tables": {"type": "array", "items": {"type": "object", "required": ["title", "columns", "rows"], "properties": {
+        "title": {"type": "string"}, "columns": {"type": "array", "items": {"type": "string"}},
+        "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}}}},
+    "flows": {"type": "array", "items": {"type": "object", "required": ["title", "steps"], "properties": {
+        "title": {"type": "string"}, "steps": {"type": "array", "items": {"type": "object", "required": ["time", "text"], "properties": {
+            "time": {"type": "string"}, "text": {"type": "string"}}}}}}},
+    "relations": {"type": "array", "items": {"type": "object", "required": ["title", "links"], "properties": {
+        "title": {"type": "string"}, "links": {"type": "array", "items": {"type": "object", "required": ["from", "to", "label", "time"], "properties": {
+            "from": {"type": "string"}, "to": {"type": "string"}, "label": {"type": "string"}, "time": {"type": "string"}}}}}}}}}
+VIS_PROMPT = ("下面是一場直播的內容時間軸(每行是:時段|主題|內容)。挑出用表格或圖比文字更清楚的內容,沒有適合的就給空陣列,不要硬湊。\n"
+              "- tables(0~3 個):三項以上、可以並排比較的同類內容,例如交換禮物(送的人、收的人、禮物、反應)、各成員的近況、遊戲各關結果、介紹的商品。"
+              "columns 是 2~5 個欄位名稱,rows 每列的格數跟 columns 一樣;有時間的話第一欄用「時間」並照抄時間軸的時間。時間軸沒寫到的格子填「—」。\n"
+              "- flows(0~2 個):有先後或因果關係的一件事怎麼發展,例如企劃怎麼進行、突發狀況從發生到解決。3~8 個 steps,time 照抄時間軸,text 一句話(30 字以內)。"
+              "不要只是把整場的時間軸重抄一次。\n"
+              "- relations(0~1 個):兩個人以上互相做了什麼、方向很重要的內容,例如誰送禮物給誰、誰點名誰。from 是做的人,to 是對象,label 是內容(15 字以內),time 照抄時間軸。"
+              "{who}\n"
+              "同一件事只用一種方式呈現(表格已經寫了誰送誰,就不用再畫關係圖,除非方向是重點)。\n"
+              "只根據時間軸寫,不要加入沒有的內容;方向看不出來的不要列。每格文字簡短(25 字以內)。全部用{lang}寫。\n"
+              '只輸出 JSON:{"tables":[{"title":"…","columns":["時間","…"],"rows":[["0:12:34","…"]]}],'
+              '"flows":[{"title":"…","steps":[{"time":"0:12:34","text":"…"}]}],'
+              '"relations":[{"title":"…","links":[{"from":"…","to":"…","label":"…","time":"0:12:34"}]}]}')
+
+
+def norm_visuals(v, timeline, members=()):
+    """檢查 AI 給的表格與圖:格數不對、太少、在時間軸裡找不到根據的不要"""
+    v = v if isinstance(v, dict) else {}
+    s_ = lambda x: re.sub(r"\s+", " ", str(x if x is not None else "")).strip()
+    lst = lambda o, k: [x for x in (o.get(k) or [] if isinstance(o.get(k), list) else []) if isinstance(x, dict)]
+    rows_t = [(parse_hms(x["start"]), parse_hms(x["end"]) if x.get("end") else 1e9, x["title"] + x["content"]) for x in timeline]
+    end = max([b for _, b, _ in rows_t if b < 1e9] or [0])
+    def tm(x):
+        m = re.search(r"\d+:\d\d(?::\d\d)?", s_(x))
+        return hms(parse_hms(m.group(0))) if m and parse_hms(m.group(0)) <= end + 1 else ""
+    out = dict(tables=[], flows=[], relations=[])
+    for t in lst(v, "tables")[:3]:
+        cols = [s_(c) for c in t.get("columns") or []] if isinstance(t.get("columns"), list) else []
+        rows = [[s_(c) or "—" for c in r] for r in t.get("rows") or [] if isinstance(r, list) and len(r) == len(cols)] if isinstance(t.get("rows"), list) else []
+        rows = [r for i, r in enumerate(rows) if r not in rows[:i] and sum(c != "—" for c in r) >= 2]
+        use = [i for i in range(len(cols)) if any(r[i] != "—" for r in rows)]  # 整欄都沒內容的拿掉
+        if len(rows) >= 2 and 2 <= len(use) <= 6: out["tables"].append(dict(title=s_(t.get("title")), columns=[cols[i] for i in use], rows=[[r[i] for i in use] for r in rows[:30]]))
+    for f in lst(v, "flows")[:2]:
+        st = [dict(time=tm(x.get("time")), text=s_(x.get("text"))) for x in lst(f, "steps") if s_(x.get("text"))][:10]
+        if len(st) >= 3: out["flows"].append(dict(title=s_(f.get("title")), steps=st))
+    ok = {m["name"] for m in members}
+    for f in lst(v, "relations")[:1]:
+        ls = []
+        for x in lst(f, "links"):
+            a, b, l, t = s_(x.get("from")), s_(x.get("to")), s_(x.get("label")), tm(x.get("time"))
+            if not a or not b or a == b or not l or ok and not (a in ok or b in ok): continue
+            # 兩個人要出現在同一個段落(那個時間的段落優先),否則是 AI 自己湊的
+            at = [c for s, e, c in rows_t if t and s <= parse_hms(t) < e] or [c for _, _, c in rows_t]
+            if not any(a in c and b in c for c in at): continue
+            if not any((y["from"], y["to"], y["label"]) == (a, b, l) for y in ls): ls.append({"from": a, "to": b, "label": l, "time": t})
+        if len(ls) >= 2 and len({n for x in ls for n in (x["from"], x["to"])}) <= 8: out["relations"].append(dict(title=s_(f.get("title")), links=ls[:14]))
+    return out
+
+
+def fit_rows(rows, room):
+    """時間軸放不下時,每一列的內容縮短到放得下(時間與主題留著)"""
+    if sum(len(x) + 1 for x in rows) <= room: return "\n".join(rows)
+    cut = room // max(len(rows), 1) - 2
+    if cut < 30: rows = rows[::max(2, 32 * len(rows) // room + 1)]; cut = room // max(len(rows), 1) - 2  # 列數太多:隔幾列取一列
+    return "\n".join(x if len(x) <= cut else x[:cut] + "…" for x in rows)
+
+
+def make_visuals(ai, timeline, tln, members=(), log=print, src_text=None, host=""):
+    log("找適合用表格與圖呈現的內容...")
+    src = src_text or "\n".join(f"{x['start']}-{x['end']}|{x['title']}|{x['content']}" for x in timeline)
+    who = "from、to 只能是人名(成員一律用本名:" + "、".join(m["name"] for m in members) + ")或「聊天室」。" if members else "from、to 是人名或「聊天室」。" + (f"主播一律寫「{host}」。" if host else "")
+    sys_ = VIS_PROMPT.replace("{who}", who).replace("{lang}", tln)
+    mt = min(3000, int((ai.n_ctx() or 99999) * 0.35))  # context 小的模型:回答與時間軸都縮短
+    room = max(400, ai.prompt_budget(mt, 30000) - max(0, len(sys_) - 500))
+    src = fit_rows(src.split("\n"), room)
+    o = ai.chat_json(sys_, src, lambda o: all(isinstance(o.get(k, []), list) for k in ("tables", "flows", "relations")),
+                     temperature=0.2, max_tokens=mt, schema=VIS_SCHEMA)
+    return {k: o.get(k) or [] for k in ("tables", "flows", "relations")}
+
+
+LAUGH_RE = re.compile(r"[wｗ]{2,}|草|笑|爆笑|(?:あは|わは|うは|ふふ|はは|へへ|ひひ|くく|ハハ|フフ|ヘヘ|アハ|ワハ|哈哈)+|haha|lol", re.I)
+
+
+def sum_stats(segs, labels=None, members=()):
+    """從字幕直接計算(不用 AI):每個時段的說話字數、有笑聲的句數、每位成員說話的秒數"""
+    if not segs: return None
+    end = max(s["end"] for s in segs)
+    size = next((m * 60 for m in (1, 2, 3, 5, 10, 15, 20, 30) if end / (m * 60) <= 40), 3600)
+    n = int(end // size) + 1
+    short = {m["short"]: m["name"] for m in members}
+    lab = [short.get(x, "") for x in labels] if labels and len(labels) == len(segs) and any(labels) else None
+    bins = [dict(t=i * size, chars=0, laugh=0, talk={}) for i in range(n)]
+    for i, s in enumerate(segs):
+        t = flat(s["text"])
+        b = bins[min(n - 1, int(s["start"] // size))]
+        b["chars"] += len(re.sub(r"[\s\W_]", "", t)); b["laugh"] += bool(LAUGH_RE.search(t))
+        a = s["start"]
+        while lab is not None and a < s["end"]:  # 跨時段的句子依時間分開算
+            k = min(n - 1, int(a // size)); e = min(s["end"], (k + 1) * size)
+            if e <= a: break
+            bins[k]["talk"][lab[i]] = round(bins[k]["talk"].get(lab[i], 0) + e - a, 2); a = e
+    if len(bins) > 1 and end - bins[-1]["t"] < 1: bins.pop()
+    return dict(size=size, end=end, bins=bins, who=[m["name"] for m in members] if lab is not None else [])
+
+
+def talk_total(st):
+    """[(名字, 秒數)],依成員順序;最後的 "" 是不確定是誰說的"""
+    if not st or not st.get("who"): return []
+    return [(n, sum(b["talk"].get(n, 0) for b in st["bins"])) for n in st["who"] + [""]]
+
+
+def vid_of(srts, src=None):
+    """這場的 YouTube 影片 ID(.info.json 或檔名);合併整理時沒有單一影片 → 空白"""
+    if len(srts) != 1: return ""
+    for p in [x for x in list(srts) + [src] if x]:
+        b = sub_base(p) if p.lower().endswith((".srt", ".txt", ".json")) else os.path.splitext(p)[0]
+        for ij in (b + ".info.json", os.path.splitext(b)[0] + ".info.json"):
+            i = str(load_json(ij, {}).get("id") or "")
+            if re.fullmatch(r"[A-Za-z0-9_-]{11}", i): return i
+        i = split_id(os.path.basename(b))[1]
+        if i: return i
+    return tags_of(srts, src).get("id", "")
+
+
+def visuals_md(r):
+    """.summary.md 用:表格、Mermaid 流程圖 / 關係圖、說話比例"""
+    v, md = r.get("visuals") or {}, []
+    cell = lambda t: re.sub(r"\n+", " ", str(t or "").replace("|", "/"))
+    q = lambda t: re.sub(r"[\"<>\[\]{}`]", " ", str(t or "")).strip()
+    for t in v.get("tables") or []:
+        md += [f"## {t['title']}", "", "| " + " | ".join(map(cell, t["columns"])) + " |", "|" + " --- |" * len(t["columns"])] \
+            + ["| " + " | ".join(map(cell, x)) + " |" for x in t["rows"]] + [""]
+    for f in v.get("flows") or []:
+        md += [f"## 流程:{f['title']}", "", "```mermaid", "flowchart TD"] \
+            + [f"  s{i}[\"{(x['time'] + '<br/>') if x['time'] else ''}{q(x['text'])}\"]" for i, x in enumerate(f["steps"])] \
+            + ["  " + " --> ".join(f"s{i}" for i in range(len(f["steps"]))), "```", ""]
+    for f in v.get("relations") or []:
+        ns = list(dict.fromkeys(n for x in f["links"] for n in (x["from"], x["to"])))
+        md += [f"## 關係圖:{f['title']}", "", "```mermaid", "flowchart LR"] + [f"  n{i}([\"{q(n)}\"])" for i, n in enumerate(ns)] \
+            + [f"  n{ns.index(x['from'])} -->|\"{q(x['label'])}\"| n{ns.index(x['to'])}" for x in f["links"]] + ["```", ""]
+    tt = talk_total(r.get("stats"))
+    s = sum(x for _, x in tt)
+    if s:
+        md += ["## 說話比例", "", "| 成員 | 說話時間 | 比例 |", "| --- | --- | --- |"] \
+            + [f"| {n or '不確定是誰'} | {fmt_dur(x)} | {x / s * 100:.0f}% |" for n, x in tt if x] + [""]
+    return md
 
 
 # ---- 字典 / 術語建議(選用步驟:整理視窗按「找字典 / 術語建議」才用 AI 掃一次) ----
@@ -7410,6 +9844,23 @@ NAMES_SCHEMA = {"type": "object", "required": ["entities"], "properties": {
     "entities": {"type": "array", "items": {"type": "object", "properties": {
         "name": {"type": "string"}, "variants": {"type": "array", "items": {"type": "string"}}, "type": {"type": "string"}}}},
     "terms": {"type": "array", "items": {"type": "object", "properties": {"src": {"type": "string"}, "tr": {"type": "string"}}}}}}
+
+
+def filter_dsug(rows, text, known=(), log=print):
+    """字典建議去掉不可靠的:兩個方向互相矛盾、讀音不像、正確寫法反而比較少見又不是已知名詞"""
+    pair = {(x["wrong"], x["right"]) for x in rows}
+    rows = [x for x in rows if (x["right"], x["wrong"]) not in pair and (x["right"] in known or text.count(x["right"]) >= max(2, x["n"]))]
+    rd = readings([x["wrong"] for x in rows] + [x["right"] for x in rows], log) if rows else None
+
+    def kana(i, t):
+        if not re.search(r"[\u3400-\u9fff]", t): return to_kata(t)
+        return "".join(x[1] for x in rd[i]) if rd and all(x[1] for x in rd[i]) else ""
+    out = []
+    for i, x in enumerate(rows):
+        a, b = kana(i, x["wrong"]), kana(len(rows) + i, x["right"])
+        if a and b and difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.6: out.append(x)
+    if len(rows) > len(out): log(f"去掉 {len(rows) - len(out)} 個讀音不像的建議")
+    return out
 
 
 def name_scan(ai, segs, names, terms, tl="zh-TW", log=print):
@@ -7445,6 +9896,7 @@ def name_scan(ai, segs, names, terms, tl="zh-TW", log=print):
         for v in e["variants"]:
             if len(v) < 2 or nm in v or v in nm or v not in all_text or v in known: continue
             dsug.append(dict(wrong=v, right=nm, n=all_text.count(v), type=e["type"]))
+    dsug = filter_dsug(dsug, all_text, known, log)
     dsug.sort(key=lambda x: -x["n"])
     have, tsug = {gnorm(t["src"]) for t in terms}, {}
     for m in maps:
@@ -7452,6 +9904,7 @@ def name_scan(ai, segs, names, terms, tl="zh-TW", log=print):
             if not isinstance(x, dict): continue
             a, b = str(x.get("src") or "").strip(), str(x.get("tr") or "").strip()
             if not a or not b or a == b or gnorm(a) in have or a in tsug or a not in all_text: continue
+            if tl.startswith("zh") and (re.search(r"[A-Za-z]{2,}", b) and not re.search(r"[A-Za-z]{2,}", a) or KANA_RE.search(b)): continue  # 譯成英文 / 沒翻:不是中文譯名
             tsug[a] = dict(src=a, tr=b, n=all_text.count(a))
     return dict(dict=dsug, terms=sorted(tsug.values(), key=lambda x: -x["n"]), model=ai.label(),
                 created=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
@@ -7476,36 +9929,304 @@ def norm_summary(r):
 
 
 def summary_md(r, title, names=None):
+    """names:保留參數(字典 / 術語建議不寫進摘要,只在整理視窗的分頁看)"""
     r = norm_summary(r)
     cell = lambda t: re.sub(r"\n+", " ", str(t or "").replace("|", "/"))
     paras = lambda t: [p.strip() + "\n" for p in re.split(r"\n+", str(t or "")) if p.strip()]
-    md = [f"# {title}", "", f"整理:{r.get('created', '')} · {r.get('model', '')}"
+    table = lambda cols, rows: ["| " + " | ".join(map(cell, cols)) + " |", "|" + " --- |" * len(cols)] + ["| " + " | ".join(map(cell, x)) + " |" for x in rows] + [""]
+    md = [f"# {split_id(title)[0]}", "", (f"主播:{r['host']} · " if r.get("host") else "") + f"整理:{r.get('created', '')} · {r.get('model', '')}"
+          + (f" · FWhisperGUI {r['app']}" if r.get("app") else "")
           + (f" · 合併 {len(r['parts'])} 個檔案" if r.get("parts") else "")
           + (f" · {SUM_TYPES[r['type']]}" + (f"「{r['game']}」" if r.get("game") else "") if r.get("type") in SUM_TYPES else ""), ""]
     if r.get("partial"): md += [f"> 有部分沒有整理成功({'、'.join(r['partial'])}),請參考內容時間軸", ""]
     md += ["## 整體摘要", ""] + paras(r.get("overview"))
     if r["keypoints"]: md += [f"- {k}" for k in r["keypoints"]] + [""]
-    md += ["## 內容時間軸", "", "| 時段 | 主題 | 內容摘要 |", "| --- | --- | --- |"] + \
-          [f"| {x.get('start', '')}{'-' + x['end'] if x.get('end') else ''} | {cell(x.get('title'))} | {cell(x.get('content'))} |"
-           for x in r["timeline"]] + [""]
     if r["setlist"]: md += ["## 歌單", "", "```", setlist_text(r["setlist"]), "```", ""]
+    fr = fact_rows(r)
+    for k, h, cols, rows in fr:
+        if k in ("info", "plan"): md += [f"## {h}", ""] + table(cols, rows)
     if r["themes"]:
         md += ["## 主題分析", ""]
         for i, t in enumerate(r["themes"], 1):
             md += [f"### {i}. {t['title']}" + (f"(約 {t['time']} 起)" if re.search(r"\d", t.get("time", "")) else ""), ""] + paras(t.get("text"))
+    for k, h, cols, rows in fr:
+        if k == "like": md += [f"## {h}", ""] + table(cols, rows)
+    qs = (r.get("facts") or {}).get("quote") or []
+    if qs: md += ["## 語錄", ""] + [f"- 「{x['text'].strip('「」')}」({x['time']})  \n  {x['src']}" for x in qs] + [""]
+    for k, h, cols, rows in fr:
+        if k == "goal": md += [f"## {h}", ""] + table(cols, rows)
     for k, h in (("events", "突發事件與情緒高點"), ("daily", "生活趣事")):
         if r[k]: md += [f"## {h}", ""] + [f"- **{x['time']} {x['title']}**:{x['text']}" if x.get("time") else f"- **{x['title']}**:{x['text']}"
                                            for x in r[k]] + [""]
+    md += visuals_md(r)
     if r["observations"]: md += ["## 整體觀察", ""] + [f"- **{o['label']}**:{o['text']}" for o in r["observations"]] + [""]
+    if r.get("unsure"):
+        md += ["## 尚未確認", "", "AI 列出、但跟字幕對不上的內容,請聽過再採用。", ""] + table(["項目", "內容", "影片時間", "原因"], [[x["item"], x["text"], x.get("time") or "—", x["why"]] for x in r["unsure"]])
+    md += ["## 內容時間軸", "", "| 時段 | 主題 | 內容摘要 |", "| --- | --- | --- |"] + \
+          [f"| {x.get('start', '')}{'-' + x['end'] if x.get('end') else ''} | {cell(x.get('title'))} | {cell(x.get('content'))} |"
+           for x in r["timeline"]] + [""]
     ch, ok = youtube_chapters(r["timeline"])
     md += ["## YouTube 章節" + ("" if ok else "(少於 3 個章節,YouTube 不會顯示)"), "", "```", ch, "```"]
-    nm = names or {}
-    if nm.get("dict"): md += ["", "## 建議加入修正字典", ""] + [f"- {x['wrong']} => {x['right']}({x['n']} 次)" for x in nm["dict"]]
-    if nm.get("terms"): md += ["", "## 建議加入翻譯術語表", ""] + [f"- {x['src']} => {x['tr']}({x['n']} 次)" for x in nm["terms"]]
-    if r["suspects"]:
-        md += ["", "## 可疑句(可能聽錯)", ""] + [f"- **{x['time']}** {x['text']}({x['why']})" for x in r["suspects"][:200]]
     md += ["", "> 由語音辨識字幕整理,內容可能有誤。"]
     return "\n".join(md) + "\n"
+
+
+# ---- 網頁版報告(.summary.html):單一檔案、離線可看;統計圖、表格、流程圖、關係圖、時間軸 ----
+REPORT_CSS = """
+:root{color-scheme:light;--page:#f9f9f9;--card:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;--band:#e3e8ee;--link:#1b64be;
+--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;--s0:#c2c2c2}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--card:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--band:#34393f;--link:#84b9f3;
+--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;--s0:#5a5a5a}}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.75 system-ui,"Microsoft JhengHei UI","Microsoft JhengHei","Noto Sans TC","Noto Sans CJK TC","PingFang TC",sans-serif}
+main{max-width:1000px;margin:0 auto;padding:28px 20px 60px}h1{font-size:24px;line-height:1.45;margin:0 0 4px;overflow-wrap:anywhere}
+h2{font-size:19px;margin:0 0 10px}h3{font-size:16px;margin:18px 0 6px}p{margin:0 0 10px}.muted{color:var(--ink2);font-size:14px}
+section{background:var(--card);border-radius:10px;padding:20px 22px;margin:16px 0}a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+nav{display:flex;flex-wrap:wrap;gap:4px 16px;margin:12px 0 0;font-size:14px}ul{margin:0;padding-left:22px}li{margin:4px 0}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:15px}th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--grid)}
+th{font-weight:600;color:var(--ink2);font-size:14px;white-space:nowrap}td.t,.t{white-space:nowrap;font-variant-numeric:tabular-nums}td.n{color:var(--ink2);font-variant-numeric:tabular-nums}
+tr:target{background:var(--band)}.tl td:nth-child(3){font-weight:600;min-width:9em}.tl td:nth-child(4){min-width:20em}
+svg{display:block;width:100%;height:auto;min-width:680px}svg text{fill:var(--ink2);font-size:12px;font-family:inherit}svg text.v{fill:var(--ink)}
+svg text.nm{fill:var(--ink);font-size:14px;font-weight:600}svg [data-t]{cursor:default}svg a [data-t]{cursor:pointer}.hit{fill:transparent}.hit:hover,.hit:focus{fill:var(--ink);fill-opacity:.07;outline:none}
+.legend{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:14px;margin:8px 0 4px}.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.seg{display:flex;gap:2px;height:28px;margin:6px 0}.seg div{border-radius:4px;font-size:13px;line-height:28px;padding-left:8px;color:#fff;overflow:hidden;white-space:nowrap;min-width:3px}
+.flow{display:flex;flex-wrap:wrap;gap:12px 0;margin:8px 0 4px;padding:0;list-style:none}.flow li{display:flex;align-items:center;margin:0}
+.flow div{width:196px;min-height:86px;height:100%;border:1px solid var(--axis);border-radius:8px;padding:8px 12px;font-size:15px;line-height:1.55}.flow span{display:block;font-size:13px}
+.flow li:not(:last-child)::after{content:"";width:18px;height:2px;margin-left:6px;background:var(--ink2)}.flow b{width:0;height:0;border:6px solid transparent;border-left-color:var(--ink2);border-right:0;margin-right:6px;order:3}
+.flow li:last-child b{display:none}.rel{display:grid;grid-template-columns:minmax(0,1fr);gap:4px}ol.links{margin:4px 0 0;padding-left:26px}
+.f td:last-child,.f th:last-child{width:6em}blockquote{margin:0 0 14px;padding:2px 0 2px 14px;border-left:3px solid var(--axis)}blockquote p{margin:0}
+details{margin-top:12px;font-size:14px}summary{cursor:pointer;color:var(--ink2)}pre{white-space:pre-wrap;font:14px/1.7 inherit;margin:0;font-family:inherit}
+#tip{position:fixed;display:none;pointer-events:none;background:var(--ink);color:var(--card);font-size:13px;line-height:1.55;padding:6px 10px;border-radius:6px;max-width:320px;white-space:pre-line;z-index:9}
+@media (max-width:600px){main{padding:16px 10px 40px}section{padding:16px 14px}.flow,.flow li{flex-direction:column;align-items:stretch}.flow{gap:0}.flow div{width:100%;min-height:0;height:auto}
+.flow li:not(:last-child)::after{width:2px;height:12px;margin:4px 0 0 24px}.flow b{border:6px solid transparent;border-top-color:var(--ink2);border-bottom:0;margin:0 0 4px 19px;align-self:flex-start}.scroll table{min-width:560px}.scroll.f table{min-width:0}}
+@media print{body{background:#fff}section{break-inside:avoid;padding:8px 0}nav{display:none}}
+"""
+REPORT_JS = """
+(function(){var t=document.getElementById('tip');function put(x,y){var w=t.offsetWidth,h=t.offsetHeight;
+t.style.left=Math.max(4,Math.min(x+14,innerWidth-w-8))+'px';t.style.top=(y+18+h>innerHeight?y-h-10:y+18)+'px'}
+function on(e){var g=e.target.closest&&e.target.closest('[data-t]');if(!g){t.style.display='none';return}
+t.textContent=g.getAttribute('data-t');t.style.display='block';if(e.clientX!==undefined&&e.type!=='focusin')put(e.clientX,e.clientY);else{var r=g.getBoundingClientRect();put(r.left,r.bottom-10)}}
+addEventListener('mousemove',on);addEventListener('focusin',on);addEventListener('focusout',function(){t.style.display='none'})})();
+"""
+
+
+def summary_html(r, title, vid=""):
+    r = norm_summary(r)
+    E = lambda t: html.escape(str(t if t is not None else ""), quote=True)
+    paras = lambda t: "".join(f"<p>{E(p.strip())}</p>" for p in re.split(r"\n+", str(t or "")) if p.strip())
+    tl, st, v = r["timeline"], r.get("stats") or {}, r.get("visuals") or {}
+    t0 = [parse_hms(x["start"]) for x in tl]
+
+    def href(sec):
+        if vid: return f"https://www.youtube.com/watch?v={vid}&t={int(sec)}s"
+        k = max((i for i, a in enumerate(t0) if a <= sec), default=0)
+        return f"#s{k + 1}"
+
+    def tlink(t):
+        m = re.fullmatch(r"\s*(\d+:\d\d:\d\d)(\s*[-~\u301c\uff5e]\s*\d+:\d\d:\d\d)?\s*", str(t or ""))
+        if not m: return E(t)
+        return f'<a class="t" href="{E(href(parse_hms(m.group(1))))}"{" target=_blank rel=noopener" if vid else ""}>{E(str(t).strip())}</a>'
+
+    who = list(r.get("members") or st.get("who") or [])
+    color = {n: f"var(--s{i + 1})" if i < 8 else "var(--s0)" for i, n in enumerate(who)}
+    ink_on = lambda n: "#0b0b0b" if color.get(n) == "var(--s4)" else "#fff"
+    dot = lambda n: f'<i style="background:{color.get(n, "var(--s0)")}"></i>'
+    secs = []  # (id, 標題, 內容)
+    add = lambda i, h, b: secs.append((i, h, b))
+
+    add("sum", "整體摘要", paras(r.get("overview")) + ("<ul>" + "".join(f"<li>{E(k)}</li>" for k in r["keypoints"]) + "</ul>" if r["keypoints"] else ""))
+
+    # ---- 統計圖 ----
+    bins, size = st.get("bins") or [], st.get("size") or 60
+    end = max(st.get("end") or 0, 1)
+    L, W = 74, 916
+    X = lambda s: L + (W - L) * min(s, end) / end
+    step = next((s for s in (60, 120, 300, 600, 900, 1200, 1800, 3600, 7200, 14400) if end / s <= 9), 28800)
+    rng = lambda b: f"{hms(b['t'])}~{hms(min(b['t'] + size, end))}"
+
+    def axis(y0, y1):
+        o = f'<line x1="{L}" x2="{W}" y1="{y1}" y2="{y1}" stroke="var(--axis)"/>'
+        for k in range(int(end // step) + 1):
+            x = X(k * step)
+            o += f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{y0}" y2="{y1}" stroke="var(--grid)"/>' if k else ""
+            o += f'<text x="{x:.1f}" y="{y1 + 17}" text-anchor="{"start" if not k else "end" if x > W - 16 else "middle"}">{hms(k * step)[:-3]}</text>'
+        return o
+
+    def bar(x, y, w, h, fill, rx=4):  # 上端圓角、底部平
+        rx = min(rx, w / 2, h)
+        return f'<path d="M{x:.1f} {y + h:.1f}V{y + rx:.1f}q0 {-rx:.1f} {rx:.1f} {-rx:.1f}H{x + w - rx:.1f}q{rx:.1f} 0 {rx:.1f} {rx:.1f}V{y + h:.1f}Z" fill="{fill}"/>'
+
+    def colx(b):
+        a, z = X(b["t"]), X(min(b["t"] + size, end))
+        w = max(1.5, min(24, z - a - 2))
+        return (a + z - w) / 2, w, a, z
+
+    if len(bins) >= 3 and tl:
+        laughs = sum(b["laugh"] for b in bins)
+        rows = [("chars", "說話字數", "var(--s1)", "字")] + ([("laugh", "笑聲句數", "var(--s2)", "句")] if laughs >= 5 else [])
+        H = 48 + len(rows) * 104 + 14
+        o = '<text x="0" y="24">內容段落</text>'
+        for i, x in enumerate(tl):
+            a, z = X(parse_hms(x["start"])), X(parse_hms(x["end"]) if x.get("end") else end)
+            w = max(z - a - 2, 1.5)
+            tip = f"{i + 1}. {x['title']}\n{x['start']}~{x.get('end', '')}"
+            o += (f'<a href="#s{i + 1}"><rect x="{a:.1f}" y="8" width="{w:.1f}" height="24" rx="{min(4, w / 2):.1f}" fill="var(--band)" data-t="{E(tip)}"/>'
+                  + (f'<text class="v" x="{a + w / 2:.1f}" y="24" text-anchor="middle" pointer-events="none">{i + 1}</text>' if w >= 18 else "") + "</a>")
+        y1 = 0
+        for k, (key, name, col_, unit) in enumerate(rows):
+            base_ = 58 + k * 104 + 74
+            mx = max(b[key] for b in bins) or 1
+            o += f'<text x="0" y="{base_ - 34}">{name}</text>'
+            pk = max(bins, key=lambda b: b[key])
+            for b in bins:
+                h = 70 * b[key] / mx
+                x, w, _, _ = colx(b)
+                if h: o += bar(x, base_ - h, w, h, col_)
+                if b is pk: o += f'<text class="v" x="{min(max(x + w / 2, L + 14), W - 14):.1f}" y="{base_ - h - 5:.1f}" text-anchor="middle">{b[key]:,}</text>'
+            o += axis(base_, base_) if k == len(rows) - 1 else f'<line x1="{L}" x2="{W}" y1="{base_}" y2="{base_}" stroke="var(--axis)"/>'
+            y1 = base_
+        for b in bins:  # 滑鼠停在哪個時段都看得到數字
+            _, _, a, z = colx(b)
+            ts = [x["title"] for x in tl if parse_hms(x["start"]) < b["t"] + size and (parse_hms(x["end"]) if x.get("end") else end) > b["t"]]
+            tip = rng(b) + f"\n說話 {b['chars']:,} 字" + (f"、笑聲 {b['laugh']} 句" if len(rows) > 1 else "") + "\n" + "\n".join(ts[:3])
+            o += (f'<a href="{E(href(b["t"]))}"{" target=_blank rel=noopener" if vid else ""}><rect class="hit" x="{a:.1f}" y="40" width="{z - a:.1f}" height="{y1 - 40}" data-t="{E(tip)}"/></a>')
+        d1, d2 = max(bins, key=lambda b: b["chars"]), max(bins, key=lambda b: b["laugh"])
+        note = f"每格 {size // 60} 分鐘。說話最密集\uff1a{tlink(hms(d1['t']))} 起" + (f"\uff1b笑聲最多\uff1a{tlink(hms(d2['t']))} 起" if len(rows) > 1 else "") + "。"
+        tb = "".join(f"<tr><td class=t>{rng(b)}</td><td>{b['chars']:,}</td>" + (f"<td>{b['laugh']}</td>" if len(rows) > 1 else "") + "</tr>" for b in bins)
+        add("pace", "整場節奏", f'<p class="muted">{note}</p><div class="scroll"><svg viewBox="0 0 920 {H}" role="img" aria-label="整場節奏圖">{o}</svg></div>'
+            + ('<p class="muted">笑聲依字幕文字計算\uff0c語音辨識常會省略笑聲\uff0c只供參考。</p>' if len(rows) > 1 else "")
+            + f'<details><summary>數字</summary><div class="scroll"><table><tr><th>時段</th><th>說話字數</th>{"<th>笑聲句數</th>" if len(rows) > 1 else ""}</tr>{tb}</table></div></details>')
+
+    tt = talk_total(st)
+    tot = sum(x for _, x in tt)
+    if tot:
+        nm = lambda n: n or "不確定是誰"
+        seg = "".join(f'<div style="flex:{x:.1f} 1 0;background:{color.get(n, "var(--s0)")};color:{ink_on(n) if n else "var(--ink)"}" tabindex="0" data-t="{E(nm(n))}\n{fmt_dur(x)}({x / tot * 100:.0f}%)">'
+                      + (f"{x / tot * 100:.0f}%" if x / tot >= 0.07 else "") + "</div>" for n, x in tt if x)
+        leg = '<div class="legend">' + "".join(f"<span>{dot(n)}{E(nm(n))}</span>" for n, x in tt if x) + "</div>"
+        o, base_ = "", 150
+        for b in bins:
+            s_, y = sum(b["talk"].values()), base_
+            if not s_: continue
+            x, w, a, z = colx(b)
+            ps = [(n, b["talk"].get(n, 0)) for n in list(st["who"]) + [""] if b["talk"].get(n, 0) * 140 / size > 0.5]
+            sc = 140 / max(size, max(sum(q["talk"].values()) for q in bins))
+            for i, (n, q) in enumerate(ps):
+                h = q * sc; y -= h
+                hh = max(h - (2 if i else 0), 0.6)  # 色塊之間留 2px
+                c_ = color.get(n, "var(--s0)")
+                o += bar(x, y, w, hh, c_) if i == len(ps) - 1 else f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{hh:.1f}" fill="{c_}"/>'
+            tip = rng(b) + "\n" + "\n".join(f"{nm(n)} {q / s_ * 100:.0f}%" for n, q in sorted(b["talk"].items(), key=lambda z_: -z_[1]) if q)
+            o += f'<a href="{E(href(b["t"]))}"{" target=_blank rel=noopener" if vid else ""}><rect class="hit" x="{a:.1f}" y="4" width="{z - a:.1f}" height="{base_ - 4}" data-t="{E(tip)}"/></a>'
+        tb = "".join(f"<tr><td>{E(nm(n))}</td><td>{fmt_dur(x)}</td><td>{x / tot * 100:.0f}%</td></tr>" for n, x in tt if x)
+        unk = next((x for n, x in tt if not n), 0) / tot
+        add("talk", "誰說得多", f'<div class="seg" role="img" aria-label="說話比例">{seg}</div>{leg}<h3>各時段的說話時間</h3><div class="scroll"><svg viewBox="0 0 920 176" role="img" aria-label="各時段的說話時間">'
+            + axis(8, base_) + f'<text x="0" y="{base_ - 66}">說話時間</text>' + o + "</svg></div>"
+            + f'<p class="muted">依聲音判斷的說話者標註計算' + (f"\uff1b{unk * 100:.0f}% 的說話時間不確定是誰\uff08多人同時說話、太短或有背景音樂\uff09" if unk >= 0.005 else "") + "。</p>"
+            + f'<details><summary>數字</summary><table><tr><th>成員</th><th>說話時間</th><th>比例</th></tr>{tb}</table></details>')
+
+    # ---- 表格、流程圖、關係圖 ----
+    for i, t in enumerate(v.get("tables") or [], 1):
+        cell = lambda c: (dot(c) + E(c)) if c in color else tlink(c)
+        add(f"tb{i}", t["title"] or "對照表", '<div class="scroll legend" style="display:block"><table><tr>' + "".join(f"<th>{E(c)}</th>" for c in t["columns"]) + "</tr>"
+            + "".join("<tr>" + "".join(f"<td>{cell(c)}</td>" for c in row) + "</tr>" for row in t["rows"]) + "</table></div>")
+    for i, f in enumerate(v.get("flows") or [], 1):
+        add(f"fl{i}", f["title"] or "流程", '<ol class="flow">' + "".join(
+            f'<li><div>{"<span>" + tlink(x["time"]) + "</span>" if x["time"] else ""}{E(x["text"])}</div><b></b></li>' for x in f["steps"]) + "</ol>")
+    for i, f in enumerate(v.get("relations") or [], 1):
+        add(f"re{i}", f["title"] or "關係圖", '<div class="rel"><div class="scroll">' + relation_svg(f["links"], color, E) + '</div><ol class="links">' + "".join(
+            f'<li>{E(x["from"])} → {E(x["to"])}\uff1a{E(x["label"])}' + (f' <span class="muted">({tlink(x["time"])})</span>' if x["time"] else "") + "</li>" for x in f["links"]) + "</ol></div>")
+
+    add("tl", "內容時間軸", '<div class="scroll"><table class="tl"><tr><th>#</th><th>時段</th><th>主題</th><th>內容摘要</th></tr>' + "".join(
+        f'<tr id="s{i}"><td class=n>{i}</td><td class=t>{tlink(x["start"])}</td><td>{E(x["title"])}</td><td>{E(x.get("content"))}</td></tr>' for i, x in enumerate(tl, 1)) + "</table></div>")
+    if r["setlist"]:
+        add("set", f"歌單({len(r['setlist'])} 首)", '<div class="scroll"><table><tr><th>時間</th><th>曲名</th><th>原唱</th></tr>' + "".join(
+            f'<tr><td>{tlink(x["start"])}</td><td>{E(x["title"])}</td><td>{E(x.get("artist"))}</td></tr>' for x in r["setlist"]) + "</table></div>")
+    if r["themes"]:
+        add("th", "主題分析", "".join(f"<h3>{i}. {E(t['title'])}" + (f' <span class="muted">({tlink(t["time"])} 起)</span>' if re.search(r"\d", t.get("time", "")) else "")
+                                  + f"</h3>{paras(t.get('text'))}" for i, t in enumerate(r["themes"], 1)))
+    for k, h in (("events", "突發事件與情緒高點"), ("daily", "生活趣事")):
+        if r[k]: add(k, h, "<ul>" + "".join(f"<li>{tlink(x['time']) + ' ' if x.get('time') else ''}<b>{E(x['title'])}</b>\uff1a{E(x['text'])}</li>" for x in r[k]) + "</ul>")
+    if r["observations"]: add("ob", "整體觀察", "<ul>" + "".join(f"<li><b>{E(o['label'])}</b>\uff1a{E(o['text'])}</li>" for o in r["observations"]) + "</ul>")
+    ftab = lambda cols, rows: '<div class="scroll f"><table><tr>' + "".join(f"<th>{E(c)}</th>" for c in cols) + "</tr>" + "".join(
+        "<tr>" + "".join(f"<td>{tlink(c) if i == len(row) - 1 else f'<b>{E(c)}</b>' if cols[i] == '項目' else E(c)}</td>" for i, c in enumerate(row)) + "</tr>" for row in rows) + "</table></div>"
+    for k, h, cols, rows in fact_rows(r): add(k, h, ftab(cols, rows))
+    qs = (r.get("facts") or {}).get("quote") or []
+    if qs: add("quote", "語錄", "".join(f'<blockquote><p>{E("「" + x["text"].strip("「」") + "」")}</p><p class="muted" lang="ja">{E(x["src"])} · {tlink(x["time"])}</p></blockquote>' for x in qs))
+    if r.get("unsure"):
+        add("unsure", "尚未確認", '<p class="muted">AI 列出、但跟字幕對不上的內容\uff0c請聽過再採用。</p>' + ftab(["項目", "內容", "原因", "影片時間"], [[x["item"], x["text"], x["why"], x.get("time") or "—"] for x in r["unsure"]]))
+    if r.get("checked"):
+        add("ck", f"對照時間軸後修正的內容({len(r['checked'])} 條)", "<details><summary>看改了什麼</summary><ul>" + "".join(
+            f"<li>{tlink(x['time'])} {E(x['why'])}<br><span class=muted>原本\uff1a{E(x['old'])}</span></li>" for x in r["checked"]) + "</ul></details>")
+    order = ["sum", "set", "info", "plan", "th", "like", "quote", "goal", "events", "daily", "tb", "fl", "re", "ob", "unsure", "pace", "talk", "ck", "tl"]
+    secs.sort(key=lambda x: order.index(re.sub(r"(?<=^tb|^fl|^re)\d+$", "", x[0])))
+    head = split_id(title)[0]
+    meta = (f"主播\uff1a{E(r['host'])} · " if r.get("host") else "") + f"整理\uff1a{E(r.get('created', ''))} · {E(r.get('model', ''))}" + (f" · FWhisperGUI {E(r['app'])}" if r.get("app") else "") + (f" · {SUM_TYPES[r['type']]}" + (f"「{E(r['game'])}」" if r.get("game") else "") if r.get("type") in SUM_TYPES else "") \
+        + (f' · <a href="https://www.youtube.com/watch?v={vid}" target=_blank rel=noopener>YouTube</a>' if vid else "")
+    mem = '<div class="legend">' + "".join(f"<span>{dot(n)}{E(n)}</span>" for n in who) + "</div>" if who else ""
+    part = f'<p class="muted">有部分沒有整理成功({E("、".join(r["partial"]))}),請參考內容時間軸</p>' if r.get("partial") else ""
+    return ('<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f"<title>{E(head)}</title><style>{REPORT_CSS}</style></head><body><main><h1>{E(head)}</h1><p class=\"muted\" style=\"margin:0\">{meta}</p>{mem}{part}"
+            "<nav>" + "".join(f'<a href="#{i}">{E(h)}</a>' for i, h, _ in secs) + "</nav>"
+            + "".join(f'<section id="{i}"><h2>{E(h)}</h2>{b}</section>' for i, h, b in secs)
+            + f'<p class="muted">由語音辨識字幕整理\uff0c內容可能有誤。</p></main><div id="tip" role="status"></div><script>{REPORT_JS}</script></body></html>\n')
+
+
+def relation_svg(links, color, E):
+    """關係圖:人名排成一圈,箭頭 = 誰對誰;線上的編號對應下面的清單(同一方向的合成一條線)"""
+    ns = list(dict.fromkeys(n for x in links for n in (x["from"], x["to"])))
+    k = len(ns)
+    H = 120 if k == 2 else 250 if k <= 4 else 400
+    cx, cy, rx, ry = 460, H / 2, 300, H / 2 - 34
+    ang = [math.pi, 0] if k == 2 else [-math.pi / 2 + 2 * math.pi * i / k + (-math.pi / 4 if k == 4 else 0) for i in range(k)]
+    if k == 4: rx, ry = rx * 1.05, ry * 1.38
+    pos = {n: (cx + rx * math.cos(a), cy + ry * math.sin(a)) for n, a in zip(ns, ang)}
+    wid = {n: 44 + sum(14 if ord(c) > 0x2e7f else 8 for c in n) for n in ns}
+    es, o, top = {}, "", ""
+    for i, x in enumerate(links, 1): es.setdefault((x["from"], x["to"]), []).append(i)
+    inside = lambda p, n, m: abs(p[0] - pos[n][0]) < wid[n] / 2 + m and abs(p[1] - pos[n][1]) < 18 + m
+    for (a, b), nos in es.items():
+        (x1, y1), (x2, y2) = pos[a], pos[b]
+        d = math.hypot(x2 - x1, y2 - y1) or 1
+        qx, qy = (x1 + x2) / 2 - (y2 - y1) / d * 52, (y1 + y2) / 2 + (x2 - x1) / d * 52
+        f = lambda t: ((1 - t) ** 2 * x1 + 2 * t * (1 - t) * qx + t * t * x2, (1 - t) ** 2 * y1 + 2 * t * (1 - t) * qy + t * t * y2)
+        ts = [t / 200 for t in range(201)]
+        t0 = next((t for t in ts if not inside(f(t), a, 3)), 0)
+        t1 = next((t for t in reversed(ts) if not inside(f(t), b, 5)), 1)
+        if t1 <= t0: continue
+        pts = [f(t0 + (t1 - t0) * j / 24) for j in range(25)]
+        (ex, ey), (px_, py_) = pts[-1], pts[-3]
+        u = math.hypot(ex - px_, ey - py_) or 1
+        ux, uy = (ex - px_) / u, (ey - py_) / u
+        c = color.get(a, "var(--s0)")
+        o += f'<path d="M' + "L".join(f"{x:.1f} {y:.1f}" for x, y in pts[:-1]) + f'" fill="none" stroke="{c}" stroke-width="2"/>' \
+             f'<path d="M{ex:.1f} {ey:.1f}L{ex - ux * 11 - uy * 5.5:.1f} {ey - uy * 11 + ux * 5.5:.1f}L{ex - ux * 11 + uy * 5.5:.1f} {ey - uy * 11 - ux * 5.5:.1f}Z" fill="{c}"/>'
+        mx, my = f(t0 + (t1 - t0) * 0.36)
+        t = "、".join(map(str, nos)); w = max(22, 12 + sum(12 if ch == "、" else 7.5 for ch in t))
+        tip = f"{a} → {b}\n" + "\n".join(f"{i}. {links[i - 1]['label']}" for i in nos)
+        top += f'<g tabindex="0" data-t="{E(tip)}"><rect x="{mx - w / 2:.1f}" y="{my - 11:.1f}" width="{w:.1f}" height="22" rx="11" fill="var(--card)" stroke="{c}" stroke-width="1.5"/>' \
+               f'<text class="v" x="{mx:.1f}" y="{my + 4.5:.1f}" text-anchor="middle">{t}</text></g>'
+    for n in ns:
+        x, y = pos[n]
+        top += f'<rect x="{x - wid[n] / 2:.1f}" y="{y - 18:.1f}" width="{wid[n]:.1f}" height="36" rx="18" fill="var(--band)"/>' \
+               f'<circle cx="{x - wid[n] / 2 + 17:.1f}" cy="{y:.1f}" r="5" fill="{color.get(n, "var(--s0)")}"/><text class="nm" x="{x + 8:.1f}" y="{y + 5:.1f}" text-anchor="middle">{E(n)}</text>'
+    return f'<svg viewBox="0 0 920 {H}" role="img" aria-label="關係圖">{o}{top}</svg>'
+
+
+def save_summary(srt, r, names=None, srts=None, src=None):
+    """寫入整理結果:.summary.json / .summary.md / .summary.html;沒有統計數字的舊結果先補算"""
+    base = sub_base(srt)
+    if not r.get("stats"):
+        try:
+            ss = srts or [srt]
+            segs = load_multi_srt(ss)[0] if len(ss) > 1 else parse_srt(srt)
+            lab = spk_labels(srt, segs) if len(ss) == 1 else None
+            ms = {m["name"]: m for m in load_members()}
+            r["stats"] = sum_stats(segs, lab, [ms.get(n) or new_member(n) for n in r.get("members") or []])
+        except (OSError, ValueError): pass
+    title = os.path.basename(base)
+    write_text(base + ".summary.json", json.dumps(r, ensure_ascii=False, indent=1))
+    write_text(base + ".summary.md", summary_md(r, title, names))
+    write_text(base + ".summary.html", summary_html(r, title, vid_of(srts or [srt], src)))
 
 
 def load_multi_srt(srts):
@@ -7522,6 +10243,7 @@ def load_multi_srt(srts):
 def run_summary(srts, c, dict_path, log=print, cancel=None, pause=None, src=None, refix=None):
     """refix:補完待補項目後重新修正(dict:字幕裡的寫法 → 正確名稱,可以是空的);沿用上次各段的結果,只重跑受影響的段落"""
     """整理一個或多個字幕(合併整理);結果存在第一個字幕旁(.summary.json / .summary.md)"""
+    srts = list(dict.fromkeys(main_srt(p) for p in srts))  # 選到雙語 / 標註字幕時改用原字幕
     segs, parts = load_multi_srt(srts) if len(srts) > 1 else (parse_srt(srts[0]), None)
     if not segs: raise AIError("字幕是空的")
     cache = AICache(srts[0] if len(srts) == 1 else srts[0] + "|" + "|".join(srts[1:]))
@@ -7536,11 +10258,23 @@ def run_summary(srts, c, dict_path, log=print, cancel=None, pause=None, src=None
             reuse = dict(old=old, fixes=dict(old.get("fixes") or {}, **{a: b for a, b in refix.items() if a and b}))
         else:
             log("上次的整理結果沒有記錄各段的中間結果(較舊的版本),改成全部重新整理")
-    ctx = sum_context(ai, srts, segs, c, dict_path, src=src, chan=file_chan(srts[0], {}), log=log)
-    r = summarize(ai, segs, known_names(dict_path), c, log=log, parts=parts, ctx=ctx, reuse=reuse)
-    base = sub_base(srts[0])
-    write_text(base + ".summary.json", json.dumps(r, ensure_ascii=False, indent=1))
-    write_text(base + ".summary.md", summary_md(r, os.path.basename(base), load_names(srts[0])))
+    media = src or find_media(srts[0])
+    col = collab_info(srts, c, media)
+    labels = None
+    if col["on"]:
+        if len(srts) == 1 and col["ok"]:
+            try: spk_auto(srts[0], segs, col["members"], media, log, cancel, c.get("spk_bi", True))
+            except (AIError, OSError, ValueError) as e:
+                if cancel and cancel.is_set(): raise
+                log(f"標記說話者失敗({e})")
+        labels = spk_labels(srts[0], segs) if len(srts) == 1 else [n for p in srts for n in spk_labels(p, parse_srt(p))]
+        if len(labels) != len(segs): labels = None
+        if not col["ok"]: log("成員名單還沒確認,整理時不使用標題猜的名字:" + "、".join(m["name"] for m in col["members"] if m not in (col.get("sure") or [])))
+        col = collab_use(col)
+    ctx = sum_context(ai, srts, segs, c, dict_path, src=src, chan=file_chan(srts[0], {}), log=log, col=col)
+    names = [w for m in col["members"] for w in [m["name"], m["short"]] + m["nick"]] + known_names(dict_path)
+    r = summarize(ai, segs, list(dict.fromkeys(names)), c, log=log, parts=parts, ctx=ctx, reuse=reuse, labels=labels)
+    save_summary(srts[0], r, load_names(srts[0]), srts, media)
     if not (cancel and cancel.is_set()): cache.clear()
     return r
 
@@ -7620,6 +10354,7 @@ def run_ai_tasks(srt, c, tasks, dict_path, log=print, cancel=None, pause=None):
     """對一個字幕檔執行 AI 後製;tasks = {"fix": off/suggest/auto, "tr": bool, "summary": bool}
     每一項分開執行,一項失敗不影響其他項;做過的 AI 請求記在 aiwork,出錯或停止後重跑會沿用。
     回傳 dict(made=[產生 / 修改的檔案], errors={項目: 錯誤訊息}, partial=整理是否用拼接的結果)"""
+    if main_srt(srt) != srt: srt = main_srt(srt); log(f"  改用原字幕:{os.path.basename(srt)}")
     segs = parse_srt(srt)
     if not segs: raise AIError("字幕是空的")
     base, made, errors, info = sub_base(srt), [], {}, {}
@@ -7629,14 +10364,55 @@ def run_ai_tasks(srt, c, tasks, dict_path, log=print, cancel=None, pause=None):
         log(f"  找到上次未完成的 AI 後製紀錄({len(cache.calls)} 個已完成的請求),做過的部分直接沿用")
     ai = AI(c, log, cancel, pause, cache)
     name = os.path.basename(srt)
+    media = (tasks or {}).get("src") or find_media(srt)
+    if tasks.get("collab"): c = dict(c, collab=tasks["collab"])
+    col = collab_info([srt], c, media)
+    if col["on"]:  # 多人連動:修正指定的聽錯寫法、標記說話者(要在翻譯與整理之前)
+        log(f"  多人連動({col['how']}):" + ("、".join(m["name"] for m in col["members"]) or "還不知道有誰") + ("" if col["ok"] else "(名單還沒確認,標題猜的名字先不採用)"))
+        col = collab_use(col)
+        names = list(dict.fromkeys([w for m in col["members"] for w in [m["name"], m["short"]] + m["nick"]] + names))
+        orig, before = base + ".orig.srt", srt_text(segs)
+        n = fix_heard(segs, col["members"])
+        if n:
+            if not os.path.exists(orig): write_text(orig, before); made.append(orig)
+            write_text(srt, srt_text(segs)); made.append(srt); made.extend(sync_siblings(srt, segs))
+            log(f"  修正聽錯的名字:{n} 段")
+        if col["ok"]:
+            try:
+                n = spk_auto(srt, segs, col["members"], media, log, cancel, c.get("spk_bi", True))
+                if n is not None: log(f"  說話者:標註 {n} / {len(segs)} 段,其他不確定的沒有標註")
+            except (AIError, OSError, ValueError) as e:
+                if cancel and cancel.is_set(): return dict(made=made, errors={k: "已停止" for k in TASK_NAME if tasks.get(k) not in (None, False, "off")}, partial=False)
+                log(f"  標記說話者失敗({e}),其他項目繼續")
+
+    hm = None if col["on"] else host_member([srt], media, (c.get("sum_host") or "").strip())[0]
+    ppl = [hm, *mentioned(segs, hm)] if hm else []
+    if hm and any(hm["wrong"].values()):
+        orig, before = base + ".orig.srt", srt_text(segs)
+        n = fix_heard(segs, [hm])
+        if n:
+            if not os.path.exists(orig): write_text(orig, before); made.append(orig)
+            write_text(srt, srt_text(segs)); made.append(srt); made.extend(sync_siblings(srt, segs))
+            log(f"  修正主播名字聽錯的寫法:{n} 段(原始字幕保留為 .orig.srt)")
 
     def do_fix():
         if tasks["fix"] == "auto" and cache.meta.get("fix_done") == text_sig(segs):
             return log("  AI 校正上次已經完成並套用,略過")
         log(f"  AI 校正 {name}({ai.label()})...")
         fx = ai_fix(ai, [flat(s["text"]) for s in segs], names,
-                    progress=lambda k, n: log(f"  校正 {k}/{n} 批") if n > 1 and k < n else None)
-        real = [f for f in fx if f["new"]]
+                    progress=lambda k, n: log(f"  校正 {k}/{n} 批") if n > 1 and k < n else None, members=col["members"] or ppl)
+        if tasks["fix"] == "auto":
+            sw = [f for f in fx if f.get("swap")]
+            if sw: log(f"  有 {len(sw)} 句想改成讀音不像的專有名詞,沒有採用(可能是修正字典用錯了):" + "、".join(f"{f['old'][:12]}→{f['new'][:12]}" for f in sw[:3]))
+        # 自動套用的只有有把握的(讀音相近、沒有動到人名與專有名詞),其他列為建議,在校對視窗邊聽邊確認
+        real = [f for f in fx if f["new"] and (tasks["fix"] != "auto" or not f.get("why"))]
+        p = aifix_path(srt)
+
+        def save_sug(rows):
+            items = [dict(start=segs[f["i"]]["start"], old=segs[f["i"]]["text"], new=f["new"], unsure=f["unsure"], why=f.get("why", "")) for f in rows]
+            write_text(p, json.dumps(dict(model=ai.label(), created=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                          items=items), ensure_ascii=False, indent=1))
+            made.append(p)
         if tasks["fix"] == "auto":
             if real:
                 orig = base + ".orig.srt"
@@ -7644,15 +10420,14 @@ def run_ai_tasks(srt, c, tasks, dict_path, log=print, cancel=None, pause=None):
                 for f in real: segs[f["i"]]["text"] = f["new"]
                 write_text(srt, srt_text(segs)); made.append(srt)
                 made.extend(sync_siblings(srt, segs))
+            rest = [f for f in fx if not any(f is x for x in real)]
+            if rest: save_sug(rest)
+            elif os.path.exists(p): os.remove(p)  # 上次留下的舊建議
             cache.set_meta(fix_done=text_sig(segs))  # 已套用:之後續行不要再對改過的字幕校正一次
-            log(f"  AI 校正:自動套用 {len(real)} 處" + (f",另有 {len(fx) - len(real)} 句可疑(沒有建議寫法)" if len(fx) > len(real) else "")
+            log(f"  AI 校正:自動套用 {len(real)} 處" + (f",另有 {len(rest)} 條沒把握的列為建議(校對視窗「AI 校正建議」可以邊聽邊確認)" if rest else "")
                 + (f";原始字幕保留為 {os.path.basename(base)}.orig.srt" if real else ""))
         else:
-            p = aifix_path(srt)
-            items = [dict(start=segs[f["i"]]["start"], old=segs[f["i"]]["text"], new=f["new"], unsure=f["unsure"]) for f in fx]
-            write_text(p, json.dumps(dict(model=ai.label(), created=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-                                          items=items), ensure_ascii=False, indent=1))
-            made.append(p)
+            save_sug(fx)
             log(f"  AI 校正:{len(real)} 處建議、{len(fx) - len(real)} 句可疑,開啟校對視窗即可逐條確認")
 
     def do_tr():
@@ -7660,30 +10435,49 @@ def run_ai_tasks(srt, c, tasks, dict_path, log=print, cancel=None, pause=None):
         texts = [flat(s["text"]) for s in segs]
         log(f"  翻譯成{TL_NAME.get(tl, tl)}({ {'google': 'Google 翻譯', 'deepl': 'DeepL'}.get(eng) or ai.label()})...")
         prog = lambda k, n: log(f"  翻譯 {k}/{n} 批") if n > 2 and k < n and k % 5 == 0 and k else None
-        if eng == "google": trs = google_translate(texts, tl, cancel, prog, pause)
-        elif eng == "deepl": trs = deepl_translate(texts, tl, c.get("deepl_key"), cancel, prog, pause)
+        p, keep = base + ".bi.srt", None
+        if tasks.get("tr_keep") and os.path.exists(p):  # 校對後更新:原文沒改的句子沿用原本的譯文
+            keep = [t if t or s.strip() else " " for t, s in zip(bi_match(segs, parse_srt(p), label_names(srt)), texts)]
+            log(f"  沿用 {sum(1 for t in keep if t)} 句原本的譯文,翻譯 {sum(1 for t in keep if not t)} 句")
+        todo = [i for i in range(len(texts)) if not (keep and keep[i])]
+        if keep and not todo: trs = keep
+        elif eng in ("google", "deepl"):
+            part = [texts[i] for i in todo]
+            part = (google_translate(part, tl, cancel, prog, pause) if eng == "google"
+                    else deepl_translate(part, tl, c.get("deepl_key"), cancel, prog, pause))
+            trs = [t or "" for t in keep] if keep else [""] * len(texts)
+            for i, t in zip(todo, part): trs[i] = t
         else:
-            trs = ai_translate(ai, texts, tl, file_terms(dict_path, srt, tasks, log), names, c.get("tr_style", ""), prog)
-        p = base + ".bi.srt"
-        write_text(p, bilingual_srt(segs, trs)); made.append(p)
-        miss = sum(1 for t, s in zip(trs, texts) if not t and s.strip())
+            gl = file_terms(dict_path, srt, tasks, log)
+            trs = ai_translate(ai, texts, tl, member_terms(col["members"], gl) + gl, names, c.get("tr_style", ""), prog, keep)
+            if col["members"] and tl.startswith("zh"):  # 音譯的名字改回原文(モニ卡 → モニカ);術語表有指定譯名的成員不動
+                ms = [m for m in col["members"] if not any(gnorm(w) == gnorm(g["src"]) for w in member_words(m) for g in gl)]
+                for i in todo: trs[i] = unify_names(trs[i], ms, full=False, skip=texts[i])
+        trs = [t.strip() for t in trs]
+        if tl == "zh-TW":
+            new = to_trad([trs[i] for i in todo], [m["name"] for m in col["members"]])
+            for i, t in zip(todo, new): trs[i] = t
+        write_text(p, bilingual_srt(segs, trs, spk_labels(srt, segs) if c.get("spk_bi", True) else None)); made.append(p)
+        bad = [i for i, (t, s) in enumerate(zip(trs, texts)) if not t and s.strip()]
+        miss = len(bad)
         log(f"  雙語字幕:{os.path.basename(p)}({len(trs) - miss}/{len(trs)} 段有譯文"
             + (f",{miss} 段 AI 沒翻好,只顯示原文" if miss else "") + ")")
+        for i in bad[:20]: log(f"    沒翻好:第 {i + 1} 段 [{hms(segs[i]['start'])}] {texts[i][:40]}")
+        if miss > 20: log(f"    ...還有 {miss - 20} 段")
 
     def do_sum():
         sai = AI(summary_cfg(c), log, cancel, pause, cache)  # 可另外指定整理用的模型
         log(f"  整理 {name}({sai.label()})...")
-        ctx = sum_context(sai, [srt], segs, c, dict_path, src=(tasks or {}).get("src"), chan=file_chan(srt, tasks), log=lambda t: log("  " + t))
+        ctx = sum_context(sai, [srt], segs, c, dict_path, src=(tasks or {}).get("src"), chan=file_chan(srt, tasks), log=lambda t: log("  " + t), col=col)
         if ctx["type"] == "game" and ctx["game"] and not ctx["game_known"]:
             log(f"  (可以在整理視窗按「遊戲名詞...」確認「{ctx['game']}」的專有名詞,之後整理與翻譯會更準)")
-        r = summarize(sai, segs, names, c, log=lambda t: log("  " + t), ctx=ctx)
-        write_text(base + ".summary.json", json.dumps(r, ensure_ascii=False, indent=1))
-        write_text(base + ".summary.md", summary_md(r, os.path.basename(base), load_names(srt)))
+        r = summarize(sai, segs, names, c, log=lambda t: log("  " + t), ctx=ctx, labels=spk_labels(srt, segs) if col["on"] else None)
+        save_summary(srt, r, load_names(srt), src=media)
         made.append(base + ".summary.md")
         info["partial"] = bool(r.get("partial"))
-        td = summary_todos(r, c, dict_path, srt)
+        td = summary_todos(r, c, dict_path, srt, media)
         if td: log(f"  待補 {len(td)} 項(" + "、".join(sorted({TODO_KIND[x['kind']] for x in td})) + "),做完後會列出待補清單")
-        log(f"  整理完成:{os.path.basename(base)}.summary.md(內容時間軸 {len(r['timeline'])} 段、重點 {len(r['keypoints'])} 條"
+        log(f"  整理完成:{os.path.basename(base)}.summary.md、.summary.html(內容時間軸 {len(r['timeline'])} 段、重點 {len(r['keypoints'])} 條"
             + (f"、主題 {len(r['themes'])} 個" if r["layout"] == "full" else "") + (f"、歌單 {len(r['setlist'])} 首" if r.get("setlist") else "") + ")"
             + (f";{'、'.join(r['partial'])}沒有整理成功" if r.get("partial") else ""))
 
@@ -7709,10 +10503,47 @@ def run_ai_tasks(srt, c, tasks, dict_path, log=print, cancel=None, pause=None):
 
 
 # ---------- 版本、更新內容、檢查更新 ----------
-APP_VERSION = "20261222v7"
+APP_VERSION = "20261231"
 UPDATE_REPO = "kaminomono/FWhisperGUI"  # GitHub Release 的位置,可在「檢查更新」視窗修改
 # 更新內容(新的在前);level:important 重要(修正會出錯、影響使用的問題)/ normal 一般 / minor 小調整
 CHANGELOG = [
+    dict(version="20261231", level="important", items=[
+        "摘要不再把主播寫成兩個人(自己和自己見面、被自己邀請):從音檔標籤讀頻道名稱與概要欄認出主播,認不出來時開始前先問",
+        "新增「主播與人名...」:列出字幕裡的稱呼,可以聽例句、從 YouTube 頻道的影片標題查正確寫法,確認一次後同一個頻道自動沿用;摘要不再在名字後面加括號猜本名",
+        "AI 校正只自動套用讀音相近、沒有動到人名與專有名詞的修改,其他列為建議並寫出原因",
+        "校正建議可以邊聽邊比對(標出改了哪些字、連前後句播放、直接改寫後採用);字典、術語建議與可疑句也可以播放",
+        "整理的版面重新安排:重點資訊與近期安排的表格、主題、喜好、語錄、目標排在前面,時間軸移到最後;每一條都對照字幕原句,對不上的列在「尚未確認」",
+        "整理每一步都檢查語言,整段英文或日文會重做或翻譯;岩、台不再被換成巖、臺",
+        "字典 / 術語建議與可疑句不再寫進摘要檔,只留在視窗;互相矛盾、讀音不像的建議不列出",
+        "摘要會寫明是用哪個版本、哪個模型整理的"]),
+    dict(version="20261230", level="normal", items=[
+        "聲音樣本可以從單人說話的音檔或影片新增(成員表「從單人音檔新增聲音樣本...」):自動找出主要說話的人,試聽確認後儲存;一次可以加好幾個檔案,不需要先有字幕",
+        "單人直播的校對視窗新增「加入聲音樣本...」;多人連動的名單會列出還缺誰的樣本,大家都有了就能直接「自動標註整份字幕」",
+        "成員表「聲音樣本...」可以看每個樣本的來源,刪掉不對的;同一個檔案重複加入時會換掉舊的"]),
+    dict(version="20261226v2", level="important", items=[
+        "整理多了網頁版報告(.summary.html,整理視窗「開啟圖表版」):整場節奏、說話比例、對照表格、流程圖 / 關係圖,時間點可以連到 YouTube;.md 也有表格與 Mermaid 圖",
+        "修正多人連動把影片 ID 的一部分當成名字(モニカ・メロデ-7R、cHYMzk):檔名後面有 _converted 等字尾也認得出 ID;名單沒確認時開始前先問,猜的名字不寫進摘要",
+        "成員改名後,說話者標註和已經整理好的摘要一起改,不用重跑;確認名單時先列出還沒歸戶的暱稱",
+        "選到 .bi.srt / .spk.srt 時自動改用原字幕和它的說話者標註,譯文不再混進摘要",
+        "名字的音譯、混合文字(莫妮卡、モニ卡、しゅuri、グリミィベ亞)自動改回本名;翻譯時成員的名字保留日文",
+        "整理寫成日文的段落自動翻成中文,也會抓出俄文、泰文等混進來的文字;日文句子不再被簡轉繁改到",
+        "多人連動整理完會對照時間軸檢查「誰做的、誰對誰」,寫反的自動修正並列出改了什麼"]),
+    dict(version="20261226", level="important", items=[
+        "多人連動:依聲音標出誰在說話(校對視窗「說話者...」),輸出 .spk.srt,雙語字幕也可以標註;不確定的不標註,可以逐句修改(Alt+數字)",
+        "多人連動的整理:寫出是哪一位說的、做的,不再全部寫成「主播」;暱稱與聽錯的寫法歸到同一個人(成員表),摘要一律用本名",
+        "多人連動可以選自動 / 開啟 / 關閉;還沒確認的成員名單與聲音樣本會列在「待補清單」",
+        "修正字典看起來是別人的時候,開始前先提醒;AI 校正不會再把人名換成讀音不像的另一個名字",
+        "整理與翻譯混進簡體字、韓文、英文單字時自動轉換或改寫",
+        "補回 20261222v7 重寫的辨識幻覺過濾(20261223、20261225 漏掉了,又用回舊的規則)",
+        "輸出資料夾旁邊新增「開啟」;各視窗的取消 / 關閉統一放在最右邊"]),
+    dict(version="20261225", level="important", items=[
+        "修正 AI 翻譯卡在同一句、按「繼續未完成」也一直失敗:只附上這幾句有出現的專有名詞、限制 AI 回覆的行數、重試時換問法;"
+        "真的翻不出來的句子先留空並繼續翻完,最後列出是哪幾段",
+        "AI 連線中斷(WinError 10054 等)時自動重新連線,llama-server 已結束就重新啟動後接著做;當時的紀錄留在 llama.log.crash.txt",
+        "校對視窗:字幕存檔後雙語字幕變成舊的時會提醒,按「更新雙語字幕」只重翻改過的句子,其他譯文保留",
+        "「AI 設定」按鈕不再被過長的模型名稱擠掉;「辨識模型清單」與「AI 設定」的關閉 / 取消按鈕移到最右邊"]),
+    dict(version="20261223", level="normal", items=[
+        "歌詞資料夾也讀得到 .srt、.vtt、.ass / .ssa(以及原本的 .txt、.lrc):只取歌詞文字;雙語或附羅馬拼音的檔案只留原文那一行"]),
     dict(version="20261222v7", level="normal", items=[
         "辨識幻覺過濾重寫:改用語速判斷(這段時間內說不說得出這麼多字),片尾問候的各種說法也認得出來",
         "「えー……」「すごい！！！」這類連續標點不再被當成符號過多"]),
@@ -8190,8 +11021,8 @@ class TermsWindow(tk.Toplevel):
         pad = dict(padx=8, pady=3)
         ttk.Label(self, text=self.HINT, foreground="#666", wraplength=px(640), justify="left").pack(anchor="w", **pad)
         bar = ttk.Frame(self); bar.pack(side="bottom", fill="x", **pad)
-        ttk.Button(bar, text="儲存", command=self.save).pack(side="right")
-        ttk.Button(bar, text="關閉", command=self.close).pack(side="right", padx=4)
+        ttk.Button(bar, text="關閉", command=self.close).pack(side="right")
+        ttk.Button(bar, text="儲存", command=self.save).pack(side="right", padx=4)
         self.extra_buttons(bar, dict_path)
         self.err = ttk.Label(bar, text="", foreground="#c62828", wraplength=px(480)); self.err.pack(side="left")
         self.text = tk.Text(self, wrap="none", font=("Microsoft JhengHei UI", 11), undo=True)
@@ -8435,7 +11266,7 @@ class AiSettingsWindow(tk.Toplevel):
                       "• 遊戲:遊戲進度、卡關、劇情反應;使用遊戲名詞的譯名\n• ASMR:收集散落各處的雜談,ASMR 本身簡短帶過\n"
                       "自動判斷:先看標題 / 檔名 / 資料夾的關鍵字,判斷不出來再讓 AI 看幾段字幕決定").pack(side="left", padx=3)
         self.entry(f, 10, "歌詞資料夾", "lyrics_dir", 40, browse="dir",
-                   tip="歌回補歌詞用:放「歌手 - 歌名.txt」(.lrc 也可以;沒有歌手時「歌名.txt」);\n"
+                   tip="歌回補歌詞用:放「歌手 - 歌名.txt」(.lrc / .srt / .vtt / .ass 也可以,只取文字;沒有歌手時「歌名.txt」);\n"
                        "資料夾裡沒有的歌,在補歌詞視窗貼上後會存進來,下次直接用。留空 = 程式資料夾裡的 lyrics")
 
         f = ttk.LabelFrame(body, text="其他"); f.pack(fill="x", **pad)
@@ -8445,8 +11276,8 @@ class AiSettingsWindow(tk.Toplevel):
         self.entry(f, 1, "單次逾時(秒)", "timeout", 8)
 
         bar = ttk.Frame(self); bar.pack(fill="x", side="bottom", **pad)
-        ttk.Button(bar, text="儲存", command=self.save).pack(side="right")
-        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="儲存", command=self.save).pack(side="right", padx=4)
         self.show_provider(); self.show_start()
 
     def show_provider(self):
@@ -8531,8 +11362,8 @@ class TypeKwWindow(tk.Toplevel):
         self.t.insert("1.0", sw.c.get("type_kw") or TYPE_KW_DEFAULT)
         bar = ttk.Frame(self); bar.pack(fill="x", padx=8, pady=6)
         ttk.Button(bar, text="還原預設", command=lambda: (self.t.delete("1.0", "end"), self.t.insert("1.0", TYPE_KW_DEFAULT))).pack(side="left")
-        ttk.Button(bar, text="確定", command=self.ok).pack(side="right")
-        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="確定", command=self.ok).pack(side="right", padx=4)
         install_ime_fix(self)
         fit_window(self, 720, 360, parent=sw, min_w=480, min_h=240)
 
@@ -8563,8 +11394,8 @@ class SumPromptWindow(tk.Toplevel):
             ttk.Button(b, text="清空(用預設)", command=lambda tx=tx: tx.delete("1.0", "end")).pack(side="left", padx=4)
             self.t[key] = tx
         bar = ttk.Frame(self); bar.pack(fill="x", padx=8, pady=6)
-        ttk.Button(bar, text="確定", command=self.ok).pack(side="right")
-        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="確定", command=self.ok).pack(side="right", padx=4)
         install_ime_fix(self)
         fit_window(self, 780, 560, parent=sw, min_w=520, min_h=360)
 
@@ -8577,6 +11408,684 @@ class SumPromptWindow(tk.Toplevel):
     def ok(self):
         for key, tx in self.t.items(): self.sw.c[key] = tx.get("1.0", "end-1c").strip()
         self.sw.sp_refresh(); self.destroy()
+
+
+class MemberDialog(tk.Toplevel):
+    """一位成員:本名、標註用的簡稱、暱稱、聽錯的寫法"""
+
+    def __init__(self, win, m=None, done=None):
+        super().__init__(win)
+        self.m, self.done_cb = m, done
+        self.title("成員資料"); self.transient(win)
+        self.e = {}
+        tips = dict(name="摘要裡一律用本名", short="標註在字幕上的名字,例:しゅり", nick="真的會這樣叫的稱呼,用逗號分隔;字幕保留原樣,摘要換成本名")
+        for r, (k, t) in enumerate((("name", "本名"), ("short", "標註用簡稱"), ("nick", "暱稱"))):
+            ttk.Label(self, text=t).grid(row=r, column=0, sticky="e", padx=6, pady=4)
+            self.e[k] = ttk.Entry(self, width=44); self.e[k].grid(row=r, column=1, sticky="w", padx=4)
+            help_icon(self, tips[k]).grid(row=r, column=2, padx=(0, 8))
+        ttk.Label(self, text="聽錯的寫法").grid(row=3, column=0, sticky="ne", padx=6, pady=4)
+        self.t = tk.Text(self, width=44, height=6, font=("Microsoft JhengHei UI", 10)); self.t.grid(row=3, column=1, sticky="w", padx=4)
+        help_icon(self, "一行一個。只寫「スリスリ」= 摘要裡當成這個人,字幕不改;\n"
+                        "寫「スリスリ=シュリシュリ」= 連字幕也改成右邊的寫法").grid(row=3, column=2, sticky="n", padx=(0, 8), pady=4)
+        if m:
+            self.e["name"].insert(0, m["name"]); self.e["short"].insert(0, m["short"]); self.e["nick"].insert(0, ", ".join(m["nick"]))
+            self.t.insert("1.0", "\n".join(a + (f"={b}" if b else "") for a, b in m["wrong"].items()))
+        bar = ttk.Frame(self); bar.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="儲存", command=self.save).pack(side="right", padx=4)
+        install_ime_fix(self)
+        self.e["name"].focus_set()
+
+    def save(self):
+        name = self.e["name"].get().strip()
+        if not name: return messagebox.showinfo("提示", "請填本名", parent=self)
+        wrong = {}
+        for l in self.t.get("1.0", "end").splitlines():
+            a, _, b = l.replace("\uff1d", "=").partition("=")
+            if a.strip(): wrong[a.strip()] = b.strip()
+        m = dict(name=name, short=self.e["short"].get().strip() or member_short(name),
+                 nick=[x.strip() for x in re.split(r"[,\uff0c、]", self.e["nick"].get()) if x.strip()], wrong=wrong)
+        m = update_member(self.m["name"] if self.m else None, m)  # 改本名:聲音樣本、字幕標記、摘要跟著改
+        self.destroy()
+        if self.done_cb: self.done_cb(m, self.m["name"] if self.m else None)
+
+
+class MembersWindow(tk.Toplevel):
+    """成員表:所有確認過的成員(下次連動自動套用)"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app; self.title("成員表"); self.transient(app)
+        ttk.Label(self, text="確認過的成員會存在這裡,標題或說明欄出現名字時自動套用。聲音樣本是聲紋數值,不是錄音,只存在這台電腦。",
+                  foreground="#666", wraplength=px(680), justify="left").pack(anchor="w", padx=10, pady=6)
+        self.tree = ttk.Treeview(self, columns=("name", "short", "nick", "wrong", "voice"), show="headings", height=10)
+        for c, t, w in (("name", "本名", 160), ("short", "簡稱", 80), ("nick", "暱稱", 150), ("wrong", "聽錯的寫法", 220), ("voice", "聲音樣本", 80)):
+            self.tree.heading(c, text=t); self.tree.column(c, width=px(w), anchor="w")
+        self.tree.pack(fill="both", expand=True, padx=10)
+        self.tree.bind("<Double-1>", lambda e: self.edit())
+        bar = ttk.Frame(self); bar.pack(fill="x", padx=10, pady=8)
+        ttk.Button(bar, text="新增...", command=lambda: MemberDialog(self, None, self.fill)).pack(side="left")
+        ttk.Button(bar, text="編輯...", command=self.edit).pack(side="left", padx=4)
+        ttk.Button(bar, text="刪除", command=self.remove).pack(side="left")
+        b = ttk.Button(bar, text="從單人音檔新增聲音樣本...", command=self.add_voice); b.pack(side="left", padx=(12, 4))
+        Tip(b, "選這位成員單人說話的音檔或影片(例如單人直播),試聽確認後存成聲音樣本;\n之後多人連動就能自動標出他說的話")
+        b = ttk.Button(bar, text="聲音樣本...", command=self.voices); b.pack(side="left")
+        Tip(b, "看選取的成員有哪些聲音樣本、從哪個檔案來的,刪掉不對的")
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+        fit_window(self, 820, 420, parent=app, min_w=680, min_h=280)
+        self.fill()
+
+    def fill(self, *_):
+        self.ms, v = load_members(), load_voices()
+        self.tree.delete(*self.tree.get_children())
+        for i, m in enumerate(self.ms):
+            self.tree.insert("", "end", iid=str(i), values=member_row(m, v))
+
+    def cur(self):
+        sel = self.tree.selection()
+        return self.ms[int(sel[0])] if sel else None
+
+    def edit(self):
+        if self.cur(): MemberDialog(self, self.cur(), self.fill)
+
+    def remove(self):
+        m = self.cur()
+        if not m or not messagebox.askyesno("刪除成員", f"從成員表刪除「{m['name']}」和他的聲音樣本?", parent=self): return
+        save_members([x for x in self.ms if x["name"] != m["name"]]); drop_voice(m["name"]); self.fill()
+
+    def voices(self):
+        if self.cur(): VoiceListWindow(self, self.cur()["name"])
+
+    def add_voice(self):
+        VoiceAddWindow(self, self.app, (self.cur() or {}).get("name", ""), done=self.fill)
+
+
+class ClipPlayer:
+    """播放影音檔的一小段(跟校對視窗用同一支解碼程式);say:顯示訊息的函式"""
+
+    def __init__(self, win, say):
+        self.win, self.say, self.proc, self.lock, self.id = win, say, None, threading.Lock(), 0
+
+    def play(self, media, a, b, gain=1.0):
+        if not self.proc or self.proc.poll() is not None:
+            if not os.path.exists(VENV_PY): return self.say("播放需要先安裝環境")
+            write_text(CLIP_PATH, CLIP_CODE)
+            self.proc = subprocess.Popen([VENV_PY, "-u", CLIP_PATH], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         text=True, encoding="utf-8", env=clean_env(), creationflags=NOWIN)
+        self.stop(); pid = self.id
+        out = os.path.join(APP_DIR, f"vclip_{pid % 2}.wav")
+        self.say(f"讀取音訊 {hms(a)} ...")
+
+        def work():
+            with self.lock:
+                try:
+                    self.proc.stdin.write(json.dumps(dict(file=media, start=a, end=b, out=out, gain=gain, norm=True), ensure_ascii=False) + "\n")
+                    self.proc.stdin.flush()
+                    r = json.loads(self.proc.stdout.readline() or '{"ok":false,"err":"播放程序已結束"}')
+                except Exception as e:
+                    r = {"ok": False, "err": str(e)}
+            try: self.win.after(0, done, r)
+            except (tk.TclError, RuntimeError): pass
+
+        def done(r):
+            if pid != self.id or not self.win.winfo_exists(): return
+            if not r.get("ok"): return self.say(f"播放失敗: {r.get('err')}")
+            try:
+                import winsound
+                winsound.PlaySound(out, winsound.SND_FILENAME | winsound.SND_ASYNC); self.say(f"播放 {hms(a)}~{hms(b)}")
+            except Exception as e:
+                self.say(f"播放失敗: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop(self):
+        self.id += 1
+        try:
+            import winsound
+            winsound.PlaySound(None, 0)
+        except Exception: pass
+
+    def close(self):
+        self.stop()
+        if self.proc and self.proc.poll() is None: kill_tree(self.proc)
+
+
+class VoiceAddWindow(tk.Toplevel):
+    """從單人說話的音檔 / 影片新增聲音樣本:找出主要的聲音 → 試聽 → 儲存"""
+
+    def __init__(self, parent, app, name="", files=None, segs=None, done=None):
+        super().__init__(parent)
+        self.app, self.done_cb, self.busy, self.cancel = app, done, False, threading.Event()
+        self.rows, self.files = [], []  # rows:[dict(media, g=群或 None, k=第幾個聲音, on, err)]
+        self.title("從單人音檔新增聲音樣本"); self.transient(parent)
+        ttk.Label(self, text="選這位成員單人說話的音檔或影片(例如單人直播),可以一次加好幾個,不需要先有字幕;長檔案會平均取樣,不用整場算完。\n"
+                             "同一個檔案聽到好幾種聲音時會分開列出(遊戲角色、來賓、BGM 等)。請雙擊右邊的片段聽聽看,確認勾選的是本人再儲存。",
+                  foreground="#666", wraplength=px(860), justify="left").pack(anchor="w", padx=10, pady=(8, 4))
+        b = ttk.Frame(self); b.pack(fill="x", padx=10, pady=2)
+        ttk.Label(b, text="成員").pack(side="left")
+        self.who = ttk.Combobox(b, width=26); self.who.pack(side="left", padx=(4, 12))
+        self.who.config(postcommand=lambda: self.who.config(values=[m["name"] for m in load_members()]))
+        self.who.set(name); self.who.bind("<<ComboboxSelected>>", lambda e: self.fill()); self.who.bind("<FocusOut>", lambda e: self.fill())
+        Tip(self.who, "選成員表裡的人,或直接輸入新的本名(儲存時會加進成員表)")
+        self.btn_add = ttk.Button(b, text="加入檔案...", command=self.browse); self.btn_add.pack(side="left")
+        self.btn_stop = ttk.Button(b, text="停止分析", command=lambda: self.cancel.set(), state="disabled"); self.btn_stop.pack(side="left", padx=4)
+        self.status = ttk.Label(self, text="", foreground="#0b5394", wraplength=px(860), justify="left")
+        self.status.pack(side="bottom", anchor="w", padx=10, pady=(0, 6))
+        b = ttk.Frame(self); b.pack(side="bottom", fill="x", padx=10, pady=6)
+        ttk.Button(b, text="加入 / 不加入", command=self.toggle).pack(side="left")
+        ttk.Button(b, text="停止播放", command=lambda: self.player.stop()).pack(side="left", padx=4)
+        ttk.Button(b, text="取消", command=self.close).pack(side="right")
+        self.btn_save = ttk.Button(b, text="儲存", command=self.save, state="disabled"); self.btn_save.pack(side="right", padx=4)
+        pan = ttk.Frame(self); pan.pack(fill="both", expand=True, padx=10, pady=4)
+        self.lt = ttk.Treeview(pan, columns=("t",), show="headings", height=8, selectmode="browse")
+        self.lt.heading("t", text="代表片段(雙擊播放)"); self.lt.column("t", width=px(170), anchor="w")
+        self.lt.pack(side="right", fill="y", padx=(6, 0)); self.lt.bind("<Double-1>", lambda e: self.play())
+        self.gt = ttk.Treeview(pan, columns=("on", "file", "v", "sim", "note"), show="headings", height=8, selectmode="browse")
+        for c, t, w in (("on", "加入", 45), ("file", "檔案", 250), ("v", "聲音", 110), ("sim", "跟其他樣本", 85), ("note", "提醒", 200)):
+            self.gt.heading(c, text=t); self.gt.column(c, width=px(w), anchor="center" if c == "on" else "w", stretch=c in ("file", "note"))
+        self.gt.tag_configure("warn", foreground="#b36b00"); self.gt.tag_configure("off", foreground="#888")
+        self.gt.pack(side="left", fill="both", expand=True)
+        self.gt.bind("<<TreeviewSelect>>", lambda e: self.show()); self.gt.bind("<Double-1>", lambda e: self.toggle())
+        Tip(self.gt, "聲音:這個人的說話片段占全部的比例。跟其他樣本:跟這位成員已有的樣本(和這次加入的其他檔案)有多像。\n雙擊切換要不要加入")
+        self.player = ClipPlayer(self, lambda t: self.status.config(text=t))
+        install_ime_fix(self); fit_window(self, 920, 520, parent=parent, min_w=720, min_h=380)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        if enable_drop(self, self.add): self.status.config(text="也可以把檔案拖曳到這個視窗")
+        if files: self.add(files, segs)
+
+    def name(self):
+        return self.who.get().strip()
+
+    def browse(self):
+        fs = filedialog.askopenfilenames(parent=self, title="選擇單人說話的音檔或影片", filetypes=[("音訊/影片", " ".join("*" + e for e in MEDIA_EXT)), ("全部", "*.*")])
+        if fs: self.add(list(fs))
+
+    def add(self, paths, segs=None):
+        if self.busy: return self.status.config(text="正在分析,完成後再加入其他檔案")
+        fs = [p for p in dict.fromkeys(paths) if p.lower().endswith(MEDIA_EXT) and p not in self.files]
+        if not fs: return self.status.config(text="沒有新的音檔或影片")
+        jobs = []
+        for p in fs:
+            s, srt = segs, os.path.splitext(p)[0] + ".srt"
+            if s is None and os.path.exists(srt):  # 旁邊有字幕:取樣用字幕的時段,比較準
+                try: s = parse_srt(srt)
+                except (OSError, ValueError): s = None
+            jobs.append((p, s))
+        self.busy, self.cancel = True, threading.Event()
+        self.btn_add.config(state="disabled"); self.btn_stop.config(state="normal"); self.btn_save.config(state="disabled")
+        self.status.config(text="準備分析聲音...")
+        say = lambda t: self.after(0, lambda: self.winfo_exists() and self.status.config(text=t))
+
+        def work():
+            try: r, err = voice_scan(jobs, say, self.cancel), None
+            except Exception as e: r, err = None, str(e) if isinstance(e, AIError) else f"{type(e).__name__}: {e}"
+            try: self.after(0, self.added, fs, r, err)
+            except (tk.TclError, RuntimeError): pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def added(self, fs, r, err):
+        if not self.winfo_exists(): return
+        self.busy = False; self.btn_add.config(state="normal"); self.btn_stop.config(state="disabled")
+        if err: self.fill(); return self.status.config(text=err)
+        for p, x in zip(fs, r):
+            self.files.append(p)
+            if x.get("err"): self.rows.append(dict(media=p, g=None, k=0, on=False, err=x["err"]))
+            # 最多的那個聲音先勾起來;沒有明顯占多數時不勾,讓使用者聽過再選
+            for k, g in enumerate(x.get("groups") or []): self.rows.append(dict(media=p, g=g, k=k, on=k == 0 and g["r"] >= 0.5, err=""))
+        self.fill()
+        ok = [x for x in self.rows if x["g"]]
+        self.status.config(text="分析完成。請雙擊右邊的片段聽聽看是不是本人,再按「儲存」" if ok else "沒有找到可以用的聲音")
+        if ok and not self.gt.selection(): self.gt.selection_set(str(self.rows.index(ok[0])))
+
+    def checks(self):
+        on = [x["g"]["c"] for x in self.rows if x["on"]]
+        return [voice_check(self.name(), x["g"]["c"], x["g"]["r"], [c for c in on if c != x["g"]["c"]]) if x["g"] else (None, [x["err"]]) for x in self.rows]
+
+    def fill(self):
+        sel = self.gt.selection()
+        self.chk = self.checks()
+        self.gt.delete(*self.gt.get_children())
+        for i, (x, (sim, note)) in enumerate(zip(self.rows, self.chk)):
+            v = f"{'主要' if x['k'] == 0 else '其他'} {x['g']['r'] * 100:.0f}%" if x["g"] else "—"
+            self.gt.insert("", "end", iid=str(i), values=("✓" if x["on"] else "", os.path.basename(x["media"]), v, f"{sim * 100:.0f}%" if sim is not None else "—", "、".join(note)),
+                           tags=("warn",) if note and (x["on"] or not x["g"]) else () if x["on"] else ("off",))
+        if sel and self.gt.exists(sel[0]): self.gt.selection_set(sel[0])
+        self.btn_save.config(state="normal" if any(x["on"] for x in self.rows) and not self.busy else "disabled")
+
+    def cur(self):
+        sel = self.gt.selection()
+        return self.rows[int(sel[0])] if sel else None
+
+    def show(self):
+        x = self.cur()
+        self.lt.delete(*self.lt.get_children())
+        for i, (a, b) in enumerate(x["g"]["clips"] if x and x["g"] else []): self.lt.insert("", "end", iid=str(i), values=(f"{hms(a)}({b - a:.1f} 秒)",))
+        if x and self.chk[self.rows.index(x)][1]: self.status.config(text=f"{os.path.basename(x['media'])}:{'、'.join(self.chk[self.rows.index(x)][1])}")
+
+    def play(self):
+        x, sel = self.cur(), self.lt.selection()
+        if x and x["g"] and sel: self.player.play(x["media"], *x["g"]["clips"][int(sel[0])])
+
+    def toggle(self):
+        x = self.cur()
+        if not x or not x["g"]: return
+        x["on"] = not x["on"]
+        for y in self.rows:  # 同一個檔案只能選一個聲音
+            if x["on"] and y is not x and y["media"] == x["media"]: y["on"] = False
+        self.fill()
+
+    def save(self):
+        n = self.name()
+        if not n: return self.status.config(text="請先選成員,或輸入本名")
+        if odd_name(n): return self.status.config(text=f"「{n}」看起來不是人名,請填完整的本名")
+        self.fill()  # 名字可能剛改過,重新檢查
+        on = [(x, note) for x, (_, note) in zip(self.rows, self.chk) if x["on"]]
+        if not on: return
+        bad = [f"• {os.path.basename(x['media'])[:50]}:{'、'.join(note)}" for x, note in on if note]
+        if bad and not messagebox.askyesno("請再確認", "這些檔案有疑問:\n\n" + "\n".join(bad[:8]) + f"\n\n確定都是「{n}」本人的聲音嗎?", parent=self): return
+        if not any(m["name"] == n for m in load_members()): put_member(new_member(n))
+        put_voices([(n, x["g"]["c"], os.path.basename(x["media"])) for x, _ in on], "solo")
+        self.close()
+        if self.done_cb: self.done_cb(n, len(on))
+
+    def close(self):
+        self.cancel.set(); self.player.close(); self.destroy()
+
+
+class VoiceListWindow(tk.Toplevel):
+    """一位成員的聲音樣本:看來源、刪掉不對的、從音檔新增"""
+
+    def __init__(self, win, name):
+        super().__init__(win)
+        self.win, self.who = win, name
+        self.title(f"聲音樣本 - {name}"); self.transient(win)
+        ttk.Label(self, text=f"單人音檔、多人連動各留最近 {VOICE_MAX} 個。「跟其他樣本」明顯偏低的可能是別人的聲音,可以刪掉。",
+                  foreground="#666", wraplength=px(620), justify="left").pack(anchor="w", padx=10, pady=6)
+        self.tree = ttk.Treeview(self, columns=("k", "f", "d", "sim"), show="headings", height=8, selectmode="extended")
+        for c, t, w in (("k", "來源", 80), ("f", "檔案", 340), ("d", "日期", 90), ("sim", "跟其他樣本", 90)):
+            self.tree.heading(c, text=t); self.tree.column(c, width=px(w), anchor="w", stretch=c == "f")
+        self.tree.pack(fill="both", expand=True, padx=10)
+        b = ttk.Frame(self); b.pack(fill="x", padx=10, pady=8)
+        ttk.Button(b, text="從單人音檔新增...", command=lambda: VoiceAddWindow(self, win.app, name, done=lambda *a: self.fill())).pack(side="left")
+        ttk.Button(b, text="刪除選取的", command=self.remove).pack(side="left", padx=4)
+        ttk.Button(b, text="關閉", command=self.destroy).pack(side="right")
+        fit_window(self, 680, 360, parent=win, min_w=520, min_h=260)
+        self.fill()
+
+    def fill(self):
+        d = load_voices(); vs, src = d.get(self.who) or [], voice_src(d).get(self.who) or []
+        V = [vdec(x) for x in vs]
+        self.tree.delete(*self.tree.get_children())
+        for i, (v, s) in enumerate(zip(V, src)):
+            o = V[:i] + V[i + 1:]
+            self.tree.insert("", "end", iid=str(i), values=("單人音檔" if s.get("k") == "solo" else "多人連動", s.get("f") or "(舊版存的,沒有紀錄)", s.get("d") or "",
+                                                            f"{vdot(vmean(o), v) * 100:.0f}%" if o else "—"))
+        if self.win.winfo_exists(): self.win.fill()
+
+    def remove(self):
+        idx = {int(x) for x in self.tree.selection()}
+        if idx and messagebox.askyesno("刪除聲音樣本", f"刪除選取的 {len(idx)} 個聲音樣本?", parent=self): drop_voice(self.who, idx); self.fill()
+
+
+def member_row(m, voices):
+    return (m["name"], m["short"], "、".join(m["nick"]), "、".join(a + (f"→{b}" if b else "") for a, b in m["wrong"].items()),
+            f"{len(voices[m['name']])} 個" if m["name"] in voices else "還沒有")
+
+
+class SpeakerWindow(tk.Toplevel):
+    """成員與說話者(從校對視窗開啟):1. 確認成員 2. 聽聲音分群、指定是誰 3. 名字歸戶"""
+    NOT_ONE = "(混在一起 / 不是成員)"
+
+    def __init__(self, pw, tab=0):
+        super().__init__(pw)
+        self.pw, self.app, self.busy, self.cancel = pw, pw.app, False, threading.Event()
+        self.srt, self.emb, self.gwho, self.rows = pw.path, None, {}, []
+        self.title("成員與說話者"); self.transient(pw)
+        self.status = ttk.Label(self, text="", foreground="#0b5394", wraplength=px(860), justify="left")
+        self.status.pack(side="bottom", anchor="w", padx=10, pady=6)
+        nb = self.nb = ttk.Notebook(self); nb.pack(fill="both", expand=True, padx=8, pady=6)
+        self.tab_members(nb); self.tab_voice(nb); self.tab_names(nb)
+        install_ime_fix(self)
+        fit_window(self, 920, 620, parent=pw, min_w=700, min_h=420)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        d = load_spk(self.srt)
+        lib = {m["name"]: m for m in load_members()}
+        if d["members"]: self.members = [lib.get(n) or new_member(n) for n in d["members"]]
+        else:
+            k, c = detect_members([self.srt], pw.media)
+            self.members = k + [new_member(n) for n in c]
+        self.fill_members(); self.fill_names()
+        self.warn_names()
+        nb.select(tab)
+
+    # ---- 1. 成員 ----
+    def tab_members(self, nb):
+        fr = ttk.Frame(nb); nb.add(fr, text="1. 成員")
+        ttk.Label(fr, text="這場有哪些人。名單從標題、說明欄判斷,可能不完整(檔名太長會被截斷),請確認後按「確認名單」。",
+                  foreground="#666").pack(anchor="w", padx=6, pady=4)
+        self.mt = ttk.Treeview(fr, columns=("name", "short", "nick", "wrong", "voice"), show="headings", height=7)
+        for c, t, w in (("name", "本名", 180), ("short", "簡稱", 90), ("nick", "暱稱", 170), ("wrong", "聽錯的寫法", 250), ("voice", "聲音樣本", 80)):
+            self.mt.heading(c, text=t); self.mt.column(c, width=px(w), anchor="w")
+        self.mt.pack(fill="both", expand=True, padx=6)
+        self.mt.bind("<Double-1>", lambda e: self.edit_member())
+        b = ttk.Frame(fr); b.pack(fill="x", padx=6, pady=6)
+        self.add_cb = ttk.Combobox(b, width=24); self.add_cb.pack(side="left")
+        self.add_cb.config(postcommand=lambda: self.add_cb.config(values=[m["name"] for m in load_members() if m["name"] not in self.names()]))
+        ttk.Button(b, text="加入", command=self.add_member).pack(side="left", padx=4)
+        ttk.Button(b, text="編輯...", command=self.edit_member).pack(side="left")
+        ttk.Button(b, text="移除", command=self.del_member).pack(side="left", padx=4)
+        ttk.Button(b, text="確認名單", command=self.confirm).pack(side="right")
+        self.vo_fr = ttk.Frame(fr); self.vo_fr.pack(fill="x", padx=6, pady=(0, 6))  # 聲音樣本齊不齊
+        self.vo_lbl = ttk.Label(self.vo_fr, text=""); self.vo_lbl.pack(side="left")
+        self.vo_btn = ttk.Button(self.vo_fr, text=""); self.vo_btn.pack(side="left", padx=6)
+
+    def fill_voice(self):
+        """還沒有聲音樣本的人:可以從他的單人音檔新增;大家都有了:可以直接自動標註,不用分群指定"""
+        miss = [n for n in self.names() if n not in load_voices()]
+        if len(self.members) < 2 or any(odd_name(n) for n in self.names()): return self.vo_fr.pack_forget()
+        self.vo_fr.pack(fill="x", padx=6, pady=(0, 6))
+        if miss:
+            self.vo_lbl.config(text="還沒有聲音樣本:" + "、".join(miss), foreground="#b36b00")
+            self.vo_btn.config(text="從單人音檔新增...", command=lambda: VoiceAddWindow(self, self.app, miss[0], done=self.voice_added))
+        else:
+            self.vo_lbl.config(text="大家都有聲音樣本了", foreground="#2e7d32")
+            self.vo_btn.config(text="自動標註整份字幕", command=self.auto_mark)
+
+    def voice_added(self, n, k):
+        if not self.winfo_exists(): return
+        self.fill_members()
+        miss = [x for x in self.names() if x not in load_voices()]
+        self.status.config(text=f"「{n}」加了 {k} 個聲音樣本。" + (f"還缺:{'、'.join(miss)}(也可以到「2. 聲音」用這場的聲音指定)" if miss else "大家都有樣本了,可以按「自動標註整份字幕」"))
+
+    def auto_mark(self):
+        """用聲音樣本直接標註(手動標過的句子不動,可以復原)"""
+        if self.busy or not self.confirm(): return
+        if not self.pw.media: return self.status.config(text="找不到影音檔,請先在校對視窗按「選擇媒體檔」")
+        segs, media, names = [dict(s) for s in self.pw.segs], self.pw.media, self.names()
+        man = {i: s["spk"] for i, s in enumerate(segs) if s.get("spk_m") and s.get("spk") in names}
+        self.vo_btn.config(state="disabled"); self.status.config(text="準備分析聲音...")
+
+        def job():
+            emb = spk_embed(media, segs, len(names) + 2, self.say, self.cancel)
+            d = load_voices()
+            return emb, spk_assign(segs, emb, {n: [vdec(v) for v in d[n]] for n in names}, man)[0]
+
+        def done(r, err):
+            self.vo_btn.config(state="normal")
+            if err: return self.status.config(text=err)
+            if len(self.pw.segs) != len(segs): return self.status.config(text="分析時字幕的段落改過了,請再按一次")
+            self.emb, es = r
+            self.pw.spk_apply(es)
+            if (self.emb.get("cl") or {}).get("c"): self.guess_groups(); self.fill_groups(); self.btn_mark.config(state="normal")
+            n = sum(1 for e in es if e["n"])
+            cnt = {m["short"]: sum(1 for e in es if e["n"] == m["name"]) for m in self.members}
+            few = [k for k, v in cnt.items() if v < len(es) * 0.01]
+            self.status.config(text=f"已標註 {n} / {len(es)} 段({'、'.join(f'{k} {v}' for k, v in cnt.items())}),{len(es) - n} 段不確定、沒有標註。"
+                               + (f"{'、'.join(few)} 幾乎沒有標到,樣本可能跟這場的聲音差很多,可以到「2. 聲音」用這場的聲音指定。" if few else "請抽幾句聽聽看,")
+                               + "確認後在校對視窗按「儲存」")
+        self.work(job, done)
+
+    def names(self):
+        return [m["name"] for m in self.members]
+
+    def fill_members(self):
+        v = load_voices()
+        self.mt.delete(*self.mt.get_children())
+        for i, m in enumerate(self.members): self.mt.insert("", "end", iid=str(i), values=member_row(m, v))
+        self.who_cb.config(values=self.names() + [self.NOT_ONE]); self.nwho.config(values=self.names())
+        self.fill_voice()
+
+    def warn_names(self):
+        """名單裡有不像人名、或標題被截斷的名字 → 提醒先改成完整的本名"""
+        odd = [m["name"] for m in self.members if odd_name(m["name"])]
+        cut = [n for n in cut_names([self.srt], self.pw.media) if n in self.names()]
+        t = (f"「{'」「'.join(odd)}」看起來不是人名(可能是影片 ID 的一部分)。" if odd else "") + (f"「{'」「'.join(cut)}」可能不完整(標題被截斷)。" if cut else "")
+        if t: self.status.config(text=t + "請雙擊改成完整的本名,或移除;標題裡沒列到的人也請加入")
+        return odd
+
+    def add_member(self):
+        n = self.add_cb.get().strip()
+        if not n or n in self.names(): return
+        self.members.append(next((m for m in load_members() if m["name"] == n), None) or new_member(n))
+        self.add_cb.set(""); self.fill_members()
+
+    def edit_member(self):
+        sel = self.mt.selection()
+        if not sel: return
+        i = int(sel[0])
+        def done(m, old):
+            self.members[i] = m
+            self.members = [x for k, x in enumerate(self.members) if k == i or x["name"] != m["name"]]  # 改成名單裡已經有的人 → 合併
+            self.fill_members()
+            for x in self.rows:
+                if x["who"] == old: x["who"] = m["name"]
+            self.fill_names(); self.pw.spk_rename(old, m["name"])
+            if old and old != m["name"]:
+                n = self.app.rename_in_summary(self.srt)
+                self.status.config(text=f"「{old}」已改成「{m['name']}」,說話者標註" + ("和已經整理好的摘要" if n else "") + "也一起改了")
+        MemberDialog(self, self.members[i], done)
+
+    def del_member(self):
+        for x in sorted((int(s) for s in self.mt.selection()), reverse=True): self.members.pop(x)
+        self.fill_members()
+
+    def confirm(self):
+        if len(self.members) < 2: return self.status.config(text="多人連動至少要有兩位成員")
+        if self.warn_names(): return
+        lib = {m["name"] for m in load_members()}
+        for m in self.members:
+            if m["name"] not in lib: put_member(m)
+        d = load_spk(self.srt)
+        d["members"] = self.names()
+        d["segs"] = [e for e in d["segs"] if not e.get("n") or e["n"] in d["members"]]
+        save_spk(self.srt, d)
+        self.pw.spk_reload(); self.fill_members()
+        new = [x for x in nick_hints(self.pw.segs, self.members) if not any(x["w"] == y["w"] for y in self.rows)]
+        if new: self.rows += new; self.fill_names()
+        self.status.config(text="名單已確認。" + (f"還沒歸戶的稱呼:{'、'.join(x['w'] for x in new[:6])},已經先填在「3. 名字」,確認後按「儲存並套用」" if new else
+                                                "接著分辨誰在說話(下面的聲音樣本,或「2. 聲音」),或到「3. 名字」整理暱稱與聽錯的寫法"))
+        return True
+
+    # ---- 2. 聲音 ----
+    def tab_voice(self, nb):
+        fr = ttk.Frame(nb); nb.add(fr, text="2. 聲音")
+        ttk.Label(fr, text="程式依聲音把字幕分成幾群。選一群,雙擊右邊的句子聽聽看是誰,再指定成員;同一個人可能分成兩群,都指定給他就好。"
+                           "全部指定完按「標記整份字幕」。不確定的句子不會標註,之後可以在校對視窗逐句修改。",
+                  foreground="#666", wraplength=px(860), justify="left").pack(anchor="w", padx=6, pady=4)
+        b = ttk.Frame(fr); b.pack(fill="x", padx=6)
+        self.btn_an = ttk.Button(b, text="分析聲音", command=self.analyze); self.btn_an.pack(side="left")
+        ttk.Label(b, text="選取的這群是").pack(side="left", padx=(16, 4))
+        self.who_cb = ttk.Combobox(b, state="readonly", width=26); self.who_cb.pack(side="left")
+        self.who_cb.bind("<<ComboboxSelected>>", lambda e: self.set_who())
+        self.btn_mark = ttk.Button(b, text="標記整份字幕", command=self.mark, state="disabled"); self.btn_mark.pack(side="right")
+        pan = ttk.Frame(fr); pan.pack(fill="both", expand=True, padx=6, pady=6)
+        self.gt = ttk.Treeview(pan, columns=("g", "n", "who"), show="headings", height=8, selectmode="browse")
+        for c, t, w in (("g", "群", 50), ("n", "句數", 60), ("who", "是誰", 190)):
+            self.gt.heading(c, text=t); self.gt.column(c, width=px(w), anchor="w", stretch=c == "who")
+        self.gt.pack(side="left", fill="y")
+        self.gt.bind("<<TreeviewSelect>>", lambda e: self.show_group())
+        self.lt = ttk.Treeview(pan, columns=("time", "text"), show="headings", height=8, selectmode="browse")
+        for c, t, w in (("time", "時間", 90), ("text", "代表句(雙擊播放)", 460)):
+            self.lt.heading(c, text=t); self.lt.column(c, width=px(w), anchor="w", stretch=c == "text")
+        self.lt.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        self.lt.bind("<Double-1>", lambda e: self.play_line())
+
+    def say(self, t):
+        self.after(0, lambda: self.winfo_exists() and self.status.config(text=t))
+
+    def work(self, fn, done):
+        """背景執行 fn,完成後在主執行緒呼叫 done(結果, 錯誤訊息)"""
+        self.busy = True; self.cancel = threading.Event()
+        def run():
+            try: r, err = fn(), None
+            except Exception as e: r, err = None, str(e) if isinstance(e, AIError) else f"{type(e).__name__}: {e}"
+            def fin():
+                if not self.winfo_exists(): return
+                self.busy = False; done(r, err)
+            try: self.after(0, fin)
+            except (tk.TclError, RuntimeError): pass
+        threading.Thread(target=run, daemon=True).start()
+
+    def analyze(self):
+        if self.busy: return
+        if not self.pw.media: return self.status.config(text="找不到影音檔,請先在校對視窗按「選擇媒體檔」")
+        if len(self.members) < 2 or not self.confirm(): return self.status.config(text="請先在「1. 成員」確認名單(至少兩位)")
+        self.btn_an.config(state="disabled"); self.status.config(text="準備分析聲音...")
+        segs, media, k = [dict(s) for s in self.pw.segs], self.pw.media, len(self.members) + 2
+        def done(r, err):
+            self.btn_an.config(state="normal")
+            if err: return self.status.config(text=err)
+            self.emb = r
+            if not (r.get("cl") or {}).get("c"): return self.status.config(text="夠長的句子太少,沒辦法分群;請在校對視窗替每位成員標幾句,再按「標記整份字幕」")
+            self.guess_groups(); self.fill_groups()
+            self.btn_mark.config(state="normal")
+            self.status.config(text="分好了。每一群聽一兩句,指定是誰" + ("(有聲音樣本的成員已經先填好,請確認)" if any(self.gwho.values()) else ""))
+        self.work(lambda: spk_embed(media, segs, k, self.say, self.cancel), done)
+
+    def guess_groups(self):
+        v = {n: vmean([vdec(x) for x in load_voices()[n]]) for n in self.names() if n in load_voices()}
+        self.gwho = {}
+        for j, c in enumerate(self.emb["cl"]["c"]):
+            r = sorted(((vdot(vdec(c), x), n) for n, x in v.items()), reverse=True)
+            self.gwho[j] = r[0][1] if len(v) == len(self.members) and r and r[0][0] > 0.55 else ""
+
+    def fill_groups(self):
+        cnt = {}
+        for _, _, j, _ in self.emb["cl"]["l"]: cnt[j] = cnt.get(j, 0) + 1
+        self.gt.delete(*self.gt.get_children())
+        for j in sorted(cnt, key=lambda j: -cnt[j]): self.gt.insert("", "end", iid=str(j), values=(chr(65 + j), cnt[j], self.gwho.get(j, "")))
+        first = self.gt.get_children()
+        if first: self.gt.selection_set(first[0])
+
+    def show_group(self):
+        sel = self.gt.selection()
+        if not sel: return
+        j = int(sel[0])
+        self.who_cb.set(self.gwho.get(j, ""))
+        idx = {spk_key(s): i for i, s in enumerate(self.pw.segs)}
+        # 代表句:最接近這群中心的,字多的優先
+        ls = sorted((x for x in self.emb["cl"]["l"] if x[2] == j), key=lambda x: -x[3])[:30]
+        self.lt.delete(*self.lt.get_children())
+        for a, b, _, _ in sorted(ls, key=lambda x: -(x[3] + min(x[1] - x[0], 6) * 0.02))[:12]:
+            i = idx.get(f"{a:.2f}-{b:.2f}")
+            if i is not None: self.lt.insert("", "end", iid=str(i), values=(hms(a), flat(self.pw.segs[i]["text"])))
+
+    def play_line(self):
+        sel = self.lt.selection()
+        if sel: self.pw.select(int(sel[0]), play=True)
+
+    def set_who(self):
+        sel = self.gt.selection()
+        if not sel: return
+        j = int(sel[0]); self.gwho[j] = self.who_cb.get()
+        self.gt.set(sel[0], "who", self.gwho[j])
+
+    def mark(self):
+        if self.busy or not self.emb: return
+        segs = self.pw.segs
+        man = {i: s["spk"] for i, s in enumerate(segs) if s.get("spk_m") and s.get("spk") in self.names()}
+        samples = {n: [vdec(self.emb["cl"]["c"][j]) for j, w in self.gwho.items() if w == n] for n in self.names()}
+        for i, n in man.items():  # 手動標過的句子也是樣本
+            v = (self.emb["vec"].get(spk_key(segs[i])) or [None])[0]
+            if v and segs[i]["end"] - segs[i]["start"] >= 1.5: samples[n].append(vdec(v))
+        miss = [n for n, v in samples.items() if not v]
+        if miss:
+            return self.status.config(text=f"還沒有指定:{'、'.join(miss)}。如果每一群都不是他,請在校對視窗替他標幾句(說話者欄),再按一次")
+        es, cent = spk_assign(segs, self.emb, samples, man)
+        add_voices(cent, os.path.basename(self.pw.media or self.srt))
+        self.pw.spk_apply(es)
+        self.fill_members()
+        n = sum(1 for e in es if e["n"])
+        cnt = {m["short"]: sum(1 for e in es if e["n"] == m["name"]) for m in self.members}
+        self.status.config(text=f"已標註 {n} / {len(es)} 段({'、'.join(f'{k} {v}' for k, v in cnt.items())}),{len(es) - n} 段不確定、沒有標註。"
+                                "聲音樣本已記住,下次同樣的成員會自動標註。確認後在校對視窗按「儲存」")
+
+    # ---- 3. 名字歸戶 ----
+    def tab_names(self, nb):
+        fr = ttk.Frame(nb); nb.add(fr, text="3. 名字")
+        ttk.Label(fr, text="同一個人在字幕裡的不同寫法。AI 先猜,請確認「是誰」:暱稱 = 字幕保留、摘要換成本名;"
+                           "聽錯 = 摘要換成本名,有填「修正成」的才會改字幕。", foreground="#666", wraplength=px(860), justify="left").pack(anchor="w", padx=6, pady=4)
+        b = ttk.Frame(fr); b.pack(fill="x", padx=6)
+        self.btn_nm = ttk.Button(b, text="用 AI 找出名字", command=self.find_names); self.btn_nm.pack(side="left")
+        ttk.Button(b, text="儲存並套用", command=self.save_names).pack(side="right")
+        self.nt = ttk.Treeview(fr, columns=("w", "n", "who", "kind", "fix", "ex"), show="headings", height=8, selectmode="extended")
+        for c, t, w in (("w", "字幕裡的寫法", 120), ("n", "次數", 50), ("who", "是誰", 170), ("kind", "類型", 60), ("fix", "修正成", 120), ("ex", "例句", 320)):
+            self.nt.heading(c, text=t); self.nt.column(c, width=px(w), anchor="w", stretch=c == "ex")
+        self.nt.pack(fill="both", expand=True, padx=6, pady=6)
+        self.nt.bind("<<TreeviewSelect>>", lambda e: self.name_sel())
+        b = ttk.Frame(fr); b.pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Label(b, text="是誰").pack(side="left")
+        self.nwho = ttk.Combobox(b, state="readonly", width=24); self.nwho.pack(side="left", padx=4)
+        self.nkind = ttk.Combobox(b, state="readonly", width=6, values=["暱稱", "聽錯"]); self.nkind.pack(side="left"); self.nkind.current(0)
+        ttk.Label(b, text="修正成").pack(side="left", padx=(8, 0))
+        self.nfix = ttk.Entry(b, width=16); self.nfix.pack(side="left", padx=4)
+        ttk.Button(b, text="套用到選取的", command=self.name_set).pack(side="left")
+        ttk.Button(b, text="不是成員(移除)", command=self.name_del).pack(side="left", padx=4)
+        self.nadd = ttk.Entry(b, width=14); self.nadd.pack(side="left", padx=(16, 2))
+        ttk.Button(b, text="自己加一個", command=self.name_add).pack(side="left")
+
+    def fill_names(self):
+        self.nt.delete(*self.nt.get_children())
+        for i, x in enumerate(self.rows):
+            self.nt.insert("", "end", iid=str(i), values=(x["w"], x["n"], x["who"], "聽錯" if x["kind"] == "wrong" else "暱稱", x["fix"] if x["kind"] == "wrong" else "", x["ex"]))
+
+    def find_names(self):
+        if self.busy: return
+        if len(self.members) < 2: return self.status.config(text="請先在「1. 成員」確認名單")
+        c, segs, ms = dict(self.app.ai_set), [dict(s) for s in self.pw.segs], list(self.members)
+        self.btn_nm.config(state="disabled"); self.status.config(text="AI 找名字中...")
+        def done(r, err):
+            self.btn_nm.config(state="normal"); self.app.ai_idle()
+            if err: return self.status.config(text=f"找名字失敗:{err}")
+            self.rows = r + [x for x in self.rows if not any(x["w"] == y["w"] for y in r)]
+            for x in self.rows: x["fix"] = ""  # 預設只歸戶、不改字幕;要改字幕的由使用者填「修正成」
+            self.fill_names()
+            self.status.config(text=f"找到 {len(r)} 個可能的稱呼,請確認後按「儲存並套用」" if r else "沒有找到新的稱呼")
+        self.work(lambda: name_guess(AI(c, self.say, self.cancel), segs, ms, self.say), done)
+
+    def name_sel(self):
+        sel = self.nt.selection()
+        if len(sel) != 1: return
+        x = self.rows[int(sel[0])]
+        self.nwho.set(x["who"]); self.nkind.current(1 if x["kind"] == "wrong" else 0)
+        self.nfix.delete(0, "end"); self.nfix.insert(0, x["fix"])
+
+    def name_set(self):
+        for s in self.nt.selection():
+            x = self.rows[int(s)]
+            if self.nwho.get(): x["who"] = self.nwho.get()
+            x["kind"] = "wrong" if self.nkind.current() == 1 else "nick"
+            x["fix"] = self.nfix.get().strip() if x["kind"] == "wrong" else ""
+        self.fill_names()
+
+    def name_del(self):
+        for i in sorted((int(s) for s in self.nt.selection()), reverse=True): self.rows.pop(i)
+        self.fill_names()
+
+    def name_add(self):
+        w = self.nadd.get().strip()
+        if not w or any(x["w"] == w for x in self.rows): return
+        txt = [flat(s["text"]) for s in self.pw.segs]
+        self.rows.append(dict(w=w, n=sum(t.count(w) for t in txt), ex=next((t for t in txt if w in t), ""), who=self.nwho.get(), kind="nick", fix=""))
+        self.nadd.delete(0, "end"); self.fill_names(); self.nt.selection_set(str(len(self.rows) - 1))
+
+    def save_names(self):
+        rows = [x for x in self.rows if x["who"] in self.names()]
+        if not rows: return self.status.config(text="沒有要儲存的(「是誰」要選成員)")
+        for m in self.members:
+            for x in rows:
+                if x["who"] != m["name"]: continue
+                if x["kind"] == "wrong": m["wrong"][x["w"]] = x["fix"]
+                elif x["w"] not in m["nick"]: m["nick"].append(x["w"])
+            put_member(m)
+        self.rows = [x for x in self.rows if x not in rows]
+        self.confirm()
+        n = self.pw.fix_heard_all(self.members)
+        self.fill_names()
+        self.status.config(text=f"已存進成員表 {len(rows)} 個" + (f";字幕改了 {n} 段,確認後按「儲存」" if n else "") + "。摘要要重新整理才會套用")
+
+    def close(self):
+        self.cancel.set()
+        self.destroy()
 
 
 class AiRunDialog(tk.Toplevel):
@@ -8608,17 +12117,31 @@ class AiRunDialog(tk.Toplevel):
                                  values=["自動判斷(依資料夾 / 檔名裡的頻道名稱)", "不用頻道專用術語"] + [chan_label(c) for c in self.chans])
         self.chan.current(0); self.chan.pack(side="left", padx=4)
         if not self.chans: self.chan.config(state="disabled")
+        fr = ttk.Frame(self); fr.pack(anchor="w", **pad)
+        ttk.Label(fr, text="多人連動").pack(side="left")
+        self.collab = ttk.Combobox(fr, values=[x for x, _ in COLLAB_ITEMS], state="readonly", width=6)
+        self.collab.current([y for _, y in COLLAB_ITEMS].index(a.get("collab")) if a.get("collab") in [y for _, y in COLLAB_ITEMS] else 0)
+        self.collab.pack(side="left", padx=4)
+        col = collab_info([files[0]], a, app.media_of_srt(files[0]) or find_media(files[0]))
+        ttk.Label(fr, text=("第一個檔案看起來是連動:" + "、".join(m["short"] for m in col["members"])) if col["on"] and col["members"] else "",
+                  foreground="#0b5394").pack(side="left", padx=4)
         bar = ttk.Frame(self); bar.pack(fill="x", padx=10, pady=8)
-        ttk.Button(bar, text="開始", command=self.go).pack(side="right")
-        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="開始", command=self.go).pack(side="right", padx=4)
         install_ime_fix(self)
 
-    def go(self):
+    def go(self, skip_host=False):
         k = self.chan.current()
         tasks = dict(fix=FIX_MODES[self.fix.current()][1], tr=self.tr.get(), summary=self.sm.get(),
                      chan="auto" if k <= 0 else "none" if k == 1 else chan_key(self.chans[k - 2]))
         if tasks["fix"] == "off" and not tasks["tr"] and not tasks["summary"]:
             return messagebox.showinfo("提示", "請至少選一項", parent=self)
+        tasks["collab"] = COLLAB_ITEMS[self.collab.current()][1]
+        if not self.app.dict_check(self.files, self): return
+        if len(self.files) == 1 and (tasks["summary"] or tasks["tr"]):  # 好幾個檔案時不打斷,沒確認的列在待補
+            f = self.files[0]
+            if not self.app.member_check([f], self, lambda: ProofWindow(self.app, f, media=self.app.media_of_srt(f) or find_media(f)).speakers_open(0), tasks["collab"]): return
+            if tasks["summary"] and not skip_host and tasks["collab"] != "on" and not self.app.host_check([f], self, lambda: self.winfo_exists() and self.go(True)): return
         self.destroy()
         self.app.run_ai_job(self.files, tasks, "AI 後製既有字幕")
 
@@ -8631,17 +12154,17 @@ def merge_core(stem):
 def merge_candidates(srt):
     """同一場直播的其他字幕:同資料夾裡 YouTube 影片 ID 相同,或檔名只差在最後的編號"""
     d, stem = os.path.dirname(srt), os.path.basename(sub_base(srt))
-    vid = re.search(r"[-_ \[(]([\w-]{11})\]?\)?$", stem)
+    vid = split_id(stem)[1]
     core = merge_core(stem)
     out = []
     try: names = sorted(os.listdir(d or "."))
     except OSError: return out
     for f in names:
         p = os.path.join(d, f)
-        if not f.lower().endswith(".srt") or f.lower().endswith((".bi.srt", ".orig.srt", ".partial.srt")): continue
+        if not f.lower().endswith(".srt") or f.lower().endswith((".bi.srt", ".orig.srt", ".partial.srt", ".spk.srt")): continue
         st = os.path.basename(sub_base(p))
         if st == stem: continue
-        if (vid and vid.group(1) in st) or (core != stem and len(core) >= 2 and merge_core(st) == core):
+        if (vid and vid in st) or (core != stem and len(core) >= 2 and merge_core(st) == core):
             out.append(p)
     return out
 
@@ -8662,8 +12185,8 @@ class MergeDialog(tk.Toplevel):
             ttk.Label(self.box, text="(同資料夾裡沒找到看起來是同一場的字幕,可以按「選其他檔案」)", foreground="#888").pack(anchor="w")
         bar = ttk.Frame(self); bar.pack(fill="x", padx=10, pady=8)
         ttk.Button(bar, text="選其他檔案...", command=self.browse).pack(side="left")
-        ttk.Button(bar, text="確定", command=self.ok).pack(side="right")
-        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="確定", command=self.ok).pack(side="right", padx=4)
         fit_window(self, 600, 360, parent=win, min_w=420, min_h=200)
 
     def add(self, p, on):
@@ -8674,7 +12197,7 @@ class MergeDialog(tk.Toplevel):
     def browse(self):
         fs = filedialog.askopenfilenames(parent=self, title="選擇同一場直播的其他字幕", filetypes=[("SRT 字幕", "*.srt")],
                                          initialdir=os.path.dirname(self.win.srts[0]))
-        for f in fs:
+        for f in map(main_srt, fs):
             if f not in [p for p, _ in self.vars] and os.path.normcase(f) != os.path.normcase(self.win.srts[0]): self.add(f, True)
 
     def ok(self):
@@ -8717,8 +12240,8 @@ class SetlistDialog(tk.Toplevel):
         self.t.bind("<KeyRelease>", lambda e: self.preview())
         bar = ttk.Frame(self); bar.pack(fill="x", padx=8, pady=6)
         self.lbl = ttk.Label(bar, text="", foreground="#0b5394"); self.lbl.pack(side="left")
-        ttk.Button(bar, text="儲存", command=self.save).pack(side="right")
-        ttk.Button(bar, text="取消", command=self.close).pack(side="right", padx=4)
+        ttk.Button(bar, text="取消", command=self.close).pack(side="right")
+        ttk.Button(bar, text="儲存", command=self.save).pack(side="right", padx=4)
         ttk.Button(bar, text="清除匯入的歌單", command=self.clear).pack(side="right")
         install_ime_fix(self)
         fit_window(self, 760, 560, parent=sw, min_w=520, min_h=340)
@@ -8793,6 +12316,168 @@ class SetlistDialog(tk.Toplevel):
         self.destroy()
 
 
+class HostDialog(tk.Toplevel):
+    """單人直播:確認主播是誰、字幕裡的稱呼各是誰(存進成員表,同一個頻道只要確認一次)"""
+    HOST, NONE = "主播", "(不處理)"
+
+    def __init__(self, parent, app, srts, media=None, then=None):
+        super().__init__(parent)
+        self.app, self.srts, self.media, self.then_cb, self.rows, self.prof = app, list(srts), media, then, [], {}
+        self.withdraw(); self.title("確認主播與人名"); self.transient(parent)
+        self.player = ClipPlayer(self, lambda t: self.winfo_exists() and self.status.config(text=t))
+        ttk.Label(self, text="整理前先確認這場的主播是誰,摘要才不會把主播寫成兩個人。同一個頻道只要確認一次。",
+                  foreground="#666", wraplength=px(860), justify="left").pack(anchor="w", padx=10, pady=(8, 2))
+        m, how, _ = host_member(srts, media)
+        fr = ttk.Frame(self); fr.pack(fill="x", padx=10, pady=4)
+        ttk.Label(fr, text="主播本名").pack(side="left")
+        self.name = ttk.Combobox(fr, width=20); self.name.pack(side="left", padx=4)
+        self.name.config(postcommand=lambda: self.name.config(values=[x["name"] for x in load_members()]))
+        self.name.set(m["name"] if m else "")
+        Tip(self.name, "摘要裡一律用這個寫法")
+        ttk.Label(fr, text="其他稱呼").pack(side="left", padx=(12, 0))
+        self.nick = ttk.Entry(fr, width=34); self.nick.pack(side="left", padx=4)
+        if m: self.nick.insert(0, ", ".join(x for x in dict.fromkeys(m["nick"])))
+        help_icon(fr, "真的會這樣叫的稱呼,用逗號分隔(例:よしか、YOSHIKA);字幕保留原樣,摘要換成本名").pack(side="left")
+        self.from_lbl = ttk.Label(fr, text=f"依{how}" if how else "標題與音檔標籤都看不出主播", foreground="#0b5394" if how else "#b36b00"); self.from_lbl.pack(side="left", padx=8)
+        ttk.Label(self, text="字幕裡的稱呼是誰:選一列聽聽看,再從下面指定。已經填好的是程式猜的,請看過;不確定的留空白就好。",
+                  foreground="#666").pack(anchor="w", padx=10, pady=(6, 0))
+        bar = ttk.Frame(self); bar.pack(side="bottom", fill="x", padx=10, pady=8)
+        ttk.Button(bar, text="取消", command=self.close).pack(side="right")
+        self.btn_ok = ttk.Button(bar, text="確認" + ("並開始" if then else ""), command=self.ok); self.btn_ok.pack(side="right", padx=4)
+        if then: ttk.Button(bar, text="這次先跳過", command=self.skip).pack(side="right")
+        self.btn_net = ttk.Button(bar, text="重新從頻道查資料", command=self.scan); self.btn_net.pack(side="left")
+        Tip(self.btn_net, "用 yt-dlp 抓這部影片的概要欄、頻道簡介與近期影片標題,找出人名的正確寫法;\n只送出影片與頻道的網址,不會送出字幕")
+        self.status = ttk.Label(self, text="", foreground="#0b5394", wraplength=px(860), justify="left"); self.status.pack(side="bottom", anchor="w", padx=10)
+        b = ttk.Frame(self); b.pack(side="bottom", fill="x", padx=10, pady=4)
+        ttk.Button(b, text="▶ 播放例句", command=self.play).pack(side="left")
+        ttk.Label(b, text="選取的是").pack(side="left", padx=(14, 4))
+        self.who = ttk.Combobox(b, width=22); self.who.pack(side="left")
+        self.who.config(postcommand=lambda: self.who.config(values=[self.HOST, self.NONE] + list(dict.fromkeys(
+            [r["who"] for r in self.rows if r["who"] not in ("", self.HOST)] + [x["name"] for x in load_members()]))))
+        Tip(self.who, "「主播」、成員表裡的人,或直接打上本名(例:巫てんり)")
+        self.wrong = tk.BooleanVar(value=False)
+        c = ttk.Checkbutton(b, text="是聽錯的寫法", variable=self.wrong); c.pack(side="left", padx=8)
+        Tip(c, "勾選 = 語音辨識聽錯(例:ユシカ、吉川)\n不勾 = 真的會這樣叫的稱呼(例:天理)")
+        ttk.Button(b, text="指定", command=self.assign).pack(side="left")
+        self.fix = tk.BooleanVar(value=True)
+        c = ttk.Checkbutton(b, text="聽錯的寫法連字幕一起改", variable=self.fix); c.pack(side="right")
+        Tip(c, "下次 AI 後製時,把主播名字聽錯的寫法改回正確寫法(原字幕會保留成 .orig.srt)。\n吉川、石川這種也可能是真的人名或地名的,請先聽過再指定")
+        fr = ttk.Frame(self); fr.pack(fill="both", expand=True, padx=10, pady=4)
+        self.tree = ttk.Treeview(fr, columns=("w", "n", "who", "ex", "why"), show="headings", selectmode="extended", height=9)
+        for c, t, w in (("w", "字幕裡的寫法", 120), ("n", "次數", 50), ("who", "是誰", 150), ("ex", "例句", 300), ("why", "依據", 230)):
+            self.tree.heading(c, text=t); self.tree.column(c, width=px(w), anchor="w", stretch=c in ("ex", "why"))
+        self.tree.tag_configure("set", foreground="#1e7e34")
+        sb = ttk.Scrollbar(fr, orient="vertical", command=self.tree.yview); self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<Double-1>", lambda e: self.play()); self.tree.bind("<<TreeviewSelect>>", self.on_sel)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        install_ime_fix(self)
+        fit_window(self, 960, 560, parent=parent, min_w=760, min_h=420)
+        self.deiconify()
+        self.scan()
+
+    def close(self):
+        self.player.close(); self.destroy()
+
+    def scan(self):
+        """找字幕裡的稱呼,同時從頻道查資料(查不到不影響其他功能)"""
+        self.btn_net.config(state="disabled"); self.status.config(text="找字幕裡的稱呼...")
+        srts, media, dl = self.srts, self.media, getattr(self.app, "dl_set", None)
+        name = self.name.get().strip()
+        say = lambda t: self.after(0, lambda: self.winfo_exists() and self.status.config(text=t))
+
+        def work():
+            segs, prof, note = [], {}, ""
+            try: segs = load_multi_srt(srts)[0] if len(srts) > 1 else parse_srt(srts[0])
+            except (OSError, ValueError): pass
+            vid = video_id_of(srts[0], media)
+            if vid:
+                try:
+                    prof = fetch_profile(vid, dl, say)
+                    note = f"已查頻道「{prof['channel']}」的 {len(prof['titles'])} 個影片標題。"
+                except Exception as e: note = f"頻道資料查不到({str(e)[:120]}),只用字幕與檔案資料。"
+            else: note = "不知道是哪部 YouTube 影片,只用字幕與檔案資料。"
+            say("比對稱呼的讀音...")
+            h = host_member(srts, media, name)[0]
+            if not h and prof.get("channel"): h = find_member(clean_chan(prof["channel"])) or new_member(clean_chan(prof["channel"]))
+            if h: h = dict(h, nick=list(dict.fromkeys(h["nick"] + kana_alias(h["name"], " ".join(prof.get("titles") or []) + prof.get("desc", "")))))
+            try: rows = host_cands(segs, h, prof, say)
+            except Exception as e: rows, note = [], note + f"找稱呼失敗:{e}"
+            try: self.after(0, done, h, prof, rows, note)
+            except (tk.TclError, RuntimeError): pass
+
+        def done(h, prof, rows, note):
+            if not self.winfo_exists(): return
+            keep = {r["w"]: r for r in self.rows if r.get("set")}  # 已經指定過的不蓋掉
+            self.prof, self.rows = prof, [keep.get(r["w"], r) for r in rows]
+            if h and not self.name.get().strip(): self.name.set(h["name"]); self.from_lbl.config(text="依頻道名稱", foreground="#0b5394")
+            if h and not self.nick.get().strip(): self.nick.insert(0, ", ".join(h["nick"]))
+            self.fill(); self.btn_net.config(state="normal")
+            self.status.config(text=note + (f"找到 {len(rows)} 個可能是人名的稱呼" if rows else "字幕裡沒有找到其他稱呼"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def label(self, r):
+        return r["who"] + ("(聽錯)" if r["who"] and self.is_wrong(r) else "")
+
+    def is_wrong(self, r):
+        return r["wrong"] if "wrong" in r else r["who"] == self.HOST  # 猜是主播的:讀音像但寫法不同 = 聽錯
+
+    def fill(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, r in enumerate(self.rows):
+            self.tree.insert("", "end", iid=str(i), values=(r["w"], r["n"], self.label(r), r["ex"], r["why"]), tags=("set",) if r["who"] else ())
+
+    def on_sel(self, _=None):
+        sel = self.tree.selection()
+        if len(sel) == 1:
+            r = self.rows[int(sel[0])]
+            self.who.set(r["who"]); self.wrong.set(self.is_wrong(r) if r["who"] else r["why"].startswith("讀音"))
+
+    def play(self):
+        sel = self.tree.selection()
+        if not sel: return self.status.config(text="請先選一列")
+        if not self.media: return self.status.config(text="找不到影音檔,不能播放")
+        r = self.rows[int(sel[0])]
+        try: segs = load_multi_srt(self.srts)[0] if len(self.srts) > 1 else parse_srt(self.srts[0])
+        except (OSError, ValueError): return
+        hit = [s for s in segs if r["w"] in flat(s["text"])]  # 每按一次播下一個例句
+        if not hit: return
+        s = hit[r.get("k", 0) % len(hit)]; r["k"] = r.get("k", 0) + 1
+        r["ex"] = flat(s["text"])[:60]; self.tree.set(sel[0], "ex", r["ex"])
+        self.player.play(self.media, max(s["start"] - 0.4, 0), s["end"] + 0.4)
+
+    def assign(self):
+        w = self.who.get().strip()
+        for i in self.tree.selection():
+            r = self.rows[int(i)]
+            r.update(who="" if w == self.NONE else w, wrong=bool(self.wrong.get()) and w not in ("", self.NONE), set=True)
+            self.tree.item(i, values=(r["w"], r["n"], self.label(r), r["ex"], r["why"]), tags=("set",) if r["who"] else ())
+
+    def skip(self):
+        cb = self.then_cb; self.close()
+        if cb: cb()
+
+    def ok(self):
+        name = self.name.get().strip()
+        if not name: return self.status.config(text="請填主播本名;不知道的話按「這次先跳過」")
+        ms = {m["name"]: m for m in load_members()}
+        h = ms.get(name) or new_member(name)
+        nick = [x.strip() for x in re.split(r"[,\uff0c、]", self.nick.get()) if x.strip() and x.strip() != name]
+        h = dict(h, nick=list(dict.fromkeys(nick)), wrong=dict(h["wrong"]))
+        edit = {name: h}
+        for r in self.rows:
+            if not r["who"]: continue
+            n = name if r["who"] in (self.HOST, name) else r["who"]
+            m = edit.setdefault(n, dict(ms.get(n) or new_member(n)))
+            if r["w"] in member_words(m): continue
+            if self.is_wrong(r): m["wrong"] = dict(m["wrong"], **{r["w"]: name_core(m["short"]) if self.fix.get() else ""})
+            else: m["nick"] = list(dict.fromkeys(m["nick"] + [r["w"]]))
+        for m in edit.values(): put_member(m)
+        save_host(self.srts, self.media, name)
+        cb = self.then_cb; self.close()
+        if cb: cb()
+
+
 class TodoListWindow(tk.Toplevel):
     """AI 後製做完後:列出有待補項目的字幕,雙擊開啟那個字幕的整理視窗(待補分頁)"""
 
@@ -8800,7 +12485,7 @@ class TodoListWindow(tk.Toplevel):
         super().__init__(app)
         self.app, self.rows = app, rows
         self.title("待補清單")
-        ttk.Label(self, text="這些字幕整理時有沒辦法確定的資料(曲名、原唱、歌詞、遊戲名詞、聽不清楚的名稱)。"
+        ttk.Label(self, text="這些字幕整理時有沒辦法確定的資料(主播、成員名單、聲音樣本、AI 校正建議、曲名、原唱、歌詞、遊戲名詞、聽不清楚的名稱)。"
                              "雙擊開啟整理視窗的「待補」分頁補上,補完按「重新修正」只會重跑受影響的段落。",
                   foreground="#666", wraplength=px(700), justify="left").pack(anchor="w", padx=8, pady=6)
         self.tree = ttk.Treeview(self, columns=("file", "todo"), show="headings", height=10)
@@ -8842,8 +12527,8 @@ class SongEditDialog(tk.Toplevel):
         bar = ttk.Frame(self); bar.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
         ttk.Button(bar, text="播放這首", command=self.play).pack(side="left")
         ttk.Button(bar, text="補歌詞...", command=self.lyrics).pack(side="left", padx=4)
-        ttk.Button(bar, text="儲存", command=self.save).pack(side="right")
-        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bar, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="儲存", command=self.save).pack(side="right", padx=4)
         install_ime_fix(self)
         self.e["title"].focus_set()
 
@@ -8909,8 +12594,8 @@ class GameTermsDialog(tk.Toplevel):
         bar = ttk.Frame(self); bar.pack(fill="x", **pad)
         ttk.Button(bar, text="加入選取的", command=self.add).pack(side="left")
         ttk.Button(bar, text="全部加入", command=lambda: self.add(all_=True)).pack(side="left", padx=4)
-        if then_run: ttk.Button(bar, text="完成,開始整理", command=self.finish).pack(side="right")
-        ttk.Button(bar, text="關閉", command=self.close).pack(side="right", padx=4)
+        ttk.Button(bar, text="關閉", command=self.close).pack(side="right")
+        if then_run: ttk.Button(bar, text="完成,開始整理", command=self.finish).pack(side="right", padx=4)
         install_ime_fix(self)
         fit_window(self, 860, 560, parent=sw, min_w=600, min_h=360)
         self.lbl.config(text=f"已有 {len(g['terms'])} 條" if g else "這個遊戲還沒有名詞")
@@ -9003,6 +12688,7 @@ class SummaryWindow(tk.Toplevel):
         self.deiconify()
         try:
             self.r = norm_summary(json.load(open(self.base + ".summary.json", encoding="utf-8")))
+            if rename_summary(self.r): self.save_result()  # 整理之後才改的成員本名
             self.status.config(text=f"已載入之前的整理({self.r.get('created', '')},{self.r.get('model', '')});要重做請按「重新整理」")
         except Exception:
             self.status.config(text="還沒有整理過,按「開始整理」(長直播要幾分鐘)")
@@ -9026,15 +12712,24 @@ class SummaryWindow(tk.Toplevel):
         dv = [y for _, y in SUM_DETAIL_ITEMS]
         self.detail.current(dv.index(a.get("sum_detail")) if a.get("sum_detail") in dv else 1)
         self.detail.pack(side="left", padx=4)
-        help_icon(bar, "完整版:整體摘要、內容時間軸、主題分析、整體觀察;精簡版:整體摘要、內容時間軸\n"
+        help_icon(bar, "完整版:整體摘要、重點資訊、近期安排、主題分析、喜好、語錄、目標、整體觀察、內容時間軸;精簡版:整體摘要、內容時間軸\n"
                        "詳細程度:簡短 / 標準 / 詳細(每段分幾個段落、摘要寫多長)\n"
                        "提示詞預設、補充要求、自訂提示詞、整理用的模型在「AI 設定」").pack(side="left")
+        self.vis = tk.BooleanVar(value=a.get("sum_visual", True))
+        cb = ttk.Checkbutton(bar, text="表格與流程圖", variable=self.vis); cb.pack(side="left", padx=(8, 0))
+        Tip(cb, "整理時多用 AI 挑一次適合做成表格、流程圖、關係圖的內容(沒有適合的就不產生);\n統計圖直接從字幕計算,不受這個選項影響")
         ttk.Button(bar, text="AI 設定...", command=lambda: AiSettingsWindow(self.app)).pack(side="right")
         bar = ttk.Frame(self); bar.pack(fill="x", **pad)
         ttk.Button(bar, text="複製 YouTube 章節", command=self.copy_chapters).pack(side="left")
         ttk.Button(bar, text="複製全部(Markdown)", command=lambda: self.copy(self.md(), "已複製整理內容")).pack(side="left", padx=4)
         ttk.Button(bar, text="開啟 .md 檔", command=self.open_md).pack(side="left")
+        self.btn_html = ttk.Button(bar, text="開啟圖表版", command=self.open_html); self.btn_html.pack(side="left", padx=(4, 0))
+        Tip(self.btn_html, "用瀏覽器開啟網頁版報告(.summary.html):整場節奏、說話比例、對照表格、流程圖 / 關係圖、時間軸;\n離線也能看,時間點可以連到 YouTube")
         ttk.Button(bar, text="合併整理...", command=lambda: MergeDialog(self)).pack(side="left", padx=(12, 0))
+        b = ttk.Button(bar, text="主播與人名...", command=self.open_host); b.pack(side="left", padx=(6, 0))
+        Tip(b, "單人直播:確認主播是誰、字幕裡的稱呼各是誰(可以聽例句、從 YouTube 頻道查正確寫法);改完按「重新整理」")
+        b = ttk.Button(bar, text="成員與說話者...", command=self.open_speakers); b.pack(side="left", padx=(6, 0))
+        Tip(b, "多人連動:確認有哪些成員、分辨誰在說話、整理暱稱與聽錯的寫法;改完按「重新整理」")
         self.merge_lbl = ttk.Label(bar, text="", foreground="#888"); self.merge_lbl.pack(side="left", padx=6)
         bar = ttk.Frame(self); bar.pack(fill="x", **pad)
         ttk.Label(bar, text="直播類型").pack(side="left")
@@ -9048,7 +12743,7 @@ class SummaryWindow(tk.Toplevel):
         self.btn_game = ttk.Button(bar, text="遊戲名詞...", command=self.open_game); self.btn_game.pack(side="left")
         ttk.Label(bar, text="主播稱呼").pack(side="left", padx=(8, 0))
         self.host = ttk.Entry(bar, width=12); self.host.pack(side="left", padx=4)
-        Tip(self.host, "整理時主播一律用這個稱呼(人稱統一);\n留空 = 用翻譯術語表裡符合的頻道區段名稱,沒有就讓 AI 依字幕判斷")
+        Tip(self.host, "整理時主播一律用這個稱呼(人稱統一);\n留空 = 術語表裡符合的頻道名稱、「主播與人名...」確認過的主播,或依標題、頻道名稱、音檔標籤判斷")
         self.btn_lyr = ttk.Button(bar, text="補歌詞...", command=self.open_lyrics); self.btn_lyr.pack(side="left", padx=4)
         Tip(self.btn_lyr, "歌回:依歌單的時段,把歌詞資料夾裡(或貼上)的歌詞逐句對齊到字幕,在校對視窗逐首確認後採用")
         self.btn_setl = ttk.Button(bar, text="複製歌單", command=self.copy_setlist); self.btn_setl.pack(side="left")
@@ -9081,8 +12776,9 @@ class SummaryWindow(tk.Toplevel):
         self.dtree = ttk.Treeview(fr, columns=("wrong", "right", "n", "type"), show="headings", selectmode="extended", height=6)
         for c, t, w in (("wrong", "字幕裡的寫法", 220), ("right", "正確寫法", 220), ("n", "次數", 60), ("type", "類型", 120)):
             self.dtree.heading(c, text=t); self.dtree.column(c, width=px(w), anchor="w")
-        self.dtree.pack(fill="both", expand=True, padx=4)
+        self.dtree.pack(fill="both", expand=True, padx=4); self.dtree.bind("<Double-1>", lambda e: self.play_sug("dict"))
         b = ttk.Frame(fr); b.pack(fill="x", padx=4, pady=4)
+        ttk.Button(b, text="▶ 播放例句", command=lambda: self.play_sug("dict")).pack(side="left", padx=(0, 8))
         ttk.Button(b, text="加入字典(選取的)", command=self.add_dict).pack(side="left")
         self.dict_lbl = ttk.Label(b, text=""); self.dict_lbl.pack(side="left", padx=8)
         fr = ttk.Frame(nb); nb.add(fr, text="術語建議")
@@ -9092,13 +12788,16 @@ class SummaryWindow(tk.Toplevel):
         self.ttree = ttk.Treeview(fr, columns=("src", "tr", "n"), show="headings", selectmode="extended", height=6)
         for c, t, w in (("src", "原文", 260), ("tr", "建議譯名", 260), ("n", "次數", 60)):
             self.ttree.heading(c, text=t); self.ttree.column(c, width=px(w), anchor="w")
-        self.ttree.pack(fill="both", expand=True, padx=4)
+        self.ttree.pack(fill="both", expand=True, padx=4); self.ttree.bind("<Double-1>", lambda e: self.play_sug("terms"))
         b = ttk.Frame(fr); b.pack(fill="x", padx=4, pady=4)
+        ttk.Button(b, text="▶ 播放例句", command=lambda: self.play_sug("terms")).pack(side="left", padx=(0, 8))
         ttk.Button(b, text="加入術語表(選取的)", command=self.add_terms).pack(side="left")
         self.terms_lbl = ttk.Label(b, text=""); self.terms_lbl.pack(side="left", padx=8)
         # 可疑句:本機計算(不用 AI);雙擊開啟校對並跳到那一句
         fr = ttk.Frame(nb); nb.add(fr, text="可疑句")
-        ttk.Label(fr, text="字數跟聲音長度不成比例、重複很多次、熱詞單獨出現的句子(雙擊開啟校對)", foreground="#666").pack(anchor="w", padx=4, pady=3)
+        b = ttk.Frame(fr); b.pack(fill="x", padx=4, pady=3)
+        ttk.Button(b, text="▶ 播放", command=lambda: self.play_sug("sus")).pack(side="left", padx=(0, 8))
+        ttk.Label(b, text="字數跟聲音長度不成比例、重複很多次、熱詞單獨出現的句子(雙擊開啟校對)", foreground="#666").pack(side="left")
         self.stree = ttk.Treeview(fr, columns=("time", "text", "why"), show="headings", height=6)
         for c, t, w in (("time", "時間", 90), ("text", "內容", 520), ("why", "原因", 240)):
             self.stree.heading(c, text=t); self.stree.column(c, width=px(w), anchor="w", stretch=c == "text")
@@ -9107,7 +12806,7 @@ class SummaryWindow(tk.Toplevel):
         # 待補:整理完列出需要使用者補的資料;補完後按「重新修正」只重跑受影響的段落
         fr = ttk.Frame(nb); nb.add(fr, text="待補")
         ttk.Label(fr, text="整理時沒辦法確定的資料。雙擊(或選取後按「處理」)補上:歌曲 → 曲名 / 原唱 / 歌詞;遊戲 → 遊戲名詞;"
-                           "聽不清楚的名稱 → 正確名稱。曲名、原唱、歌詞改了就生效;遊戲名詞與名稱補完後按「重新修正」",
+                           "聽不清楚的名稱 → 正確名稱;成員、聲音樣本 → 確認後按「重新整理」。曲名、原唱、歌詞改了就生效;遊戲名詞與名稱補完後按「重新修正」",
                   foreground="#666", wraplength=px(900), justify="left").pack(anchor="w", padx=4, pady=3)
         self.ttodo = ttk.Treeview(fr, columns=("kind", "text", "st"), show="headings", height=6)
         for c, t, w in (("kind", "類型", 110), ("text", "內容", 560), ("st", "補上的", 220)):
@@ -9122,6 +12821,7 @@ class SummaryWindow(tk.Toplevel):
         ttk.Checkbutton(b, text="補上的正確名稱也加入修正字典", variable=self.fix_dict).pack(side="left")
         self.todo_lbl = ttk.Label(b, text="", foreground="#0b5394"); self.todo_lbl.pack(side="left", padx=8)
         self.pending_fix, self.todos = {}, []
+        self.player, self.play_n = None, {}
         self.nb = nb
 
     def kw_guess(self):
@@ -9156,6 +12856,46 @@ class SummaryWindow(tk.Toplevel):
         if not p: return self.status.config(text="遊戲名詞跟著修正字典存,請先在主視窗選擇修正字典")
         t, g, _ = self.cur_type()
         GameTermsDialog(self, g or (self.r or {}).get("game", ""))
+
+    def proof(self):
+        """這個字幕的校對視窗(已經開著就用那一個)"""
+        srt = self.srts[0]
+        return next((w for w in self.app.winfo_children() if isinstance(w, ProofWindow) and w.winfo_exists()
+                     and w.path and os.path.normcase(w.path) == os.path.normcase(srt)), None) \
+            or ProofWindow(self.app, srt, media=self.app.media_of_srt(srt) or find_media(srt))
+
+    def open_speakers(self, tab=0):
+        self.proof().speakers_open(tab)
+
+    def open_host(self, then=None):
+        HostDialog(self, self.app, self.srts, self.app.media_of_srt(self.srts[0]) or find_media(self.srts[0]), then)
+
+    # ---- 播放建議的例句(字典、術語、可疑句) ----
+    def play_sug(self, kind):
+        """播放選取的那一項;字典 / 術語每按一次播下一個出現的地方"""
+        tree = dict(dict=self.dtree, terms=self.ttree, sus=self.stree)[kind]
+        sel = tree.selection()
+        if not sel: return self.status.config(text="請先選一列")
+        k = int(sel[0])
+        try: segs, parts = load_multi_srt(self.srts) if len(self.srts) > 1 else (parse_srt(self.srts[0]), None)
+        except (OSError, ValueError) as e: return self.status.config(text=f"讀不到字幕:{e}")
+        if kind == "sus": hit = [s for s in segs if abs(s["start"] - self.sus[k]["start"]) < 0.5]
+        else:
+            w = self.cur_nm["dict"][k]["wrong"] if kind == "dict" else self.cur_nm["terms"][k]["src"]
+            hit = [s for s in segs if w in flat(s["text"])]
+        if not hit: return self.status.config(text="字幕裡已經沒有這個寫法")
+        n = self.play_n.get((kind, k), 0) % len(hit); self.play_n[(kind, k)] = n + 1
+        s, srt, off = hit[n], self.srts[0], 0
+        if parts:  # 合併整理:換算回是哪個檔案、檔案裡的時間
+            i = max(j for j, p in enumerate(parts) if parse_hms(p["start"]) <= s["start"] + 1)
+            srt = self.srts[i]
+            off = sum((parse_srt(p)[-1]["end"] + 1) for p in self.srts[:i])
+        media = self.app.media_of_srt(srt) or find_media(srt)
+        if not media: return self.status.config(text="找不到影音檔,不能播放")
+        t = f"{n + 1}/{len(hit)} [{hms(s['start'])}] {flat(s['text'])}"
+        if not self.player: self.player = ClipPlayer(self, lambda x: self.winfo_exists() and x.startswith("播放失敗") and self.status.config(text=x))
+        self.status.config(text=t)
+        self.player.play(media, max(s["start"] - off - 0.4, 0), s["end"] - off + 0.4)
 
     def open_lyrics(self, only=None, play=False):
         st = (self.r or {}).get("setlist") or []
@@ -9204,21 +12944,25 @@ class SummaryWindow(tk.Toplevel):
             if r.get("partial"): t.insert("end", f"有部分沒有整理成功({'、'.join(r['partial'])}),請參考內容時間軸\n", "note")
             if r.get("type") in SUM_TYPES:
                 t.insert("end", f"直播類型:{SUM_TYPES[r['type']]}" + (f"「{r['game']}」" if r.get("game") else "")
-                         + (f"({r['type_how']})" if r.get("type_how") else "") + "\n", "muted")
+                         + (f"({r['type_how']})" if r.get("type_how") else "") + (f" · 主播:{r['host']}" if r.get("host") else "") + (f" · 用 {r['app']} 整理" if r.get("app") else "") + "\n", "muted")
             t.insert("end", "整體摘要\n", "h")
             for p in re.split(r"\n+", r.get("overview") or ""):
                 if p.strip(): t.insert("end", p.strip() + "\n")
             for k in r.get("keypoints", []): t.insert("end", "• " + k + "\n")
-            t.insert("end", "內容時間軸\n", "h")
-            for x in r.get("timeline", []):
-                t.insert("end", x.get("start", "") + (f"~{x['end']}" if x.get("end") else "") + "  ", "t")
-                t.insert("end", x.get("title", "") + "\n", "ttl")
-                if x.get("content"): t.insert("end", x["content"] + "\n")
+            def tab(ks):  # 重點資訊、安排、喜好、目標:一條一行
+                for k, h, cols, rows in fact_rows(r):
+                    if k not in ks: continue
+                    t.insert("end", h + "\n", "h")
+                    for x in rows:
+                        t.insert("end", x[-1] + "  ", "t")
+                        if k in ("plan", "like"): t.insert("end", x[0] + "  ", "muted"); x = x[1:]
+                        t.insert("end", x[0], "ttl"); t.insert("end", ":" + x[1] + "\n")
             if r.get("setlist"):
                 t.insert("end", f"歌單({len(r['setlist'])} 首)\n", "h")
                 for x in r["setlist"]:
                     t.insert("end", f"{x['start']}~{x['end']}  ", "t")
                     t.insert("end", x["title"], "ttl"); t.insert("end", (f" / {x['artist']}" if x.get("artist") else "") + "\n")
+            tab(("info", "plan"))
             if r.get("themes"):
                 t.insert("end", "主題分析\n", "h")
                 for i, x in enumerate(r["themes"], 1):
@@ -9227,15 +12971,45 @@ class SummaryWindow(tk.Toplevel):
                     t.insert("end", "\n")
                     for p in re.split(r"\n+", x.get("text") or ""):
                         if p.strip(): t.insert("end", p.strip() + "\n")
+            tab(("like",))
+            qs = (r.get("facts") or {}).get("quote") or []
+            if qs: t.insert("end", "語錄\n", "h")
+            for x in qs:
+                t.insert("end", x["time"] + "  ", "t"); t.insert("end", "「" + x["text"].strip("「」") + "」\n"); t.insert("end", x["src"] + "\n", "muted")
+            tab(("goal",))
             for k, h in (("events", "突發事件與情緒高點"), ("daily", "生活趣事")):
                 if r.get(k):
                     t.insert("end", h + "\n", "h")
                     for x in r[k]:
                         if x.get("time"): t.insert("end", x["time"] + "  ", "t")
                         t.insert("end", x["title"], "ttl"); t.insert("end", ":" + x["text"] + "\n")
+            v = r.get("visuals") or {}
+            for x in v.get("tables") or []:
+                t.insert("end", x["title"] + "\n", "h"); t.insert("end", " | ".join(x["columns"]) + "\n", "muted")
+                for row in x["rows"]: t.insert("end", "• " + " | ".join(row) + "\n")
+            for x in v.get("flows") or []:
+                t.insert("end", "流程:" + x["title"] + "\n", "h")
+                for k, y in enumerate(x["steps"], 1): t.insert("end", f"{k}. "); t.insert("end", (y["time"] + "  ") if y["time"] else "", "t"); t.insert("end", y["text"] + "\n")
+            for x in v.get("relations") or []:
+                t.insert("end", "關係圖:" + x["title"] + "\n", "h")
+                for y in x["links"]: t.insert("end", f"• {y['from']} → {y['to']}:{y['label']}\n")
+            if any(v.values()) or r.get("stats"): t.insert("end", "圖表請按上面的「開啟圖表版」\n", "muted")
             if r.get("observations"):
                 t.insert("end", "整體觀察\n", "h")
                 for o in r["observations"]: t.insert("end", f"• {o['label']}:", "ttl"); t.insert("end", o["text"] + "\n")
+            if r.get("unsure"):
+                t.insert("end", "尚未確認(跟字幕對不上,請聽過再採用)\n", "h")
+                for x in r["unsure"]:
+                    if x.get("time"): t.insert("end", x["time"] + "  ", "t")
+                    t.insert("end", x["item"], "ttl"); t.insert("end", ":" + x["text"]); t.insert("end", f"({x['why']})\n", "muted")
+            if r.get("checked"):
+                t.insert("end", f"對照時間軸後修正的內容({len(r['checked'])} 條)\n", "h")
+                for x in r["checked"]: t.insert("end", x["time"] + "  ", "t"); t.insert("end", x["why"] + "\n"); t.insert("end", "原本:" + x["old"] + "\n", "muted")
+            t.insert("end", "內容時間軸\n", "h")
+            for x in r.get("timeline", []):
+                t.insert("end", x.get("start", "") + (f"~{x['end']}" if x.get("end") else "") + "  ", "t")
+                t.insert("end", x.get("title", "") + "\n", "ttl")
+                if x.get("content"): t.insert("end", x["content"] + "\n")
             ch, ok = youtube_chapters(r.get("timeline", []))
             t.insert("end", "YouTube 章節" + ("" if ok else "(少於 3 個,YouTube 不會顯示章節)") + "\n", "h"); t.insert("end", ch + "\n")
             self.btn_run.config(text="重新整理")
@@ -9265,7 +13039,7 @@ class SummaryWindow(tk.Toplevel):
 
     # ---- 待補 ----
     def fill_todo(self):
-        self.todos = summary_todos(self.r, self.app.ai_set, self.app.cur_dict_path(), self.srts[0]) if self.r else []
+        self.todos = summary_todos(self.r or {}, self.app.ai_set, self.app.cur_dict_path(), self.srts[0], self.app.media_of_srt(self.srts[0]))
         self.ttodo.delete(*self.ttodo.get_children())
         for i, x in enumerate(self.todos):
             st = f"→ {self.pending_fix[x['word']]}" if x["kind"] == "unclear" and x["word"] in self.pending_fix else ""
@@ -9291,7 +13065,10 @@ class SummaryWindow(tk.Toplevel):
         sel = self.ttodo.selection()
         if not sel: return self.todo_lbl.config(text="請先選取一項")
         x = self.todos[int(sel[0])]
-        if x["kind"] == "setlist": SetlistDialog(self)
+        if x["kind"] in ("member", "voice"): self.open_speakers(1 if x["kind"] == "voice" else 0)
+        elif x["kind"] == "host": self.open_host()
+        elif x["kind"] == "fix": self.proof().ai_open()
+        elif x["kind"] == "setlist": SetlistDialog(self)
         elif x["kind"] == "song": SongEditDialog(self, x["idx"])
         elif x["kind"] == "game": self.open_game()
         else:
@@ -9305,8 +13082,44 @@ class SummaryWindow(tk.Toplevel):
             self.todo_lbl.config(text="補完後按「重新修正」")
 
     def save_result(self):
-        write_text(self.base + ".summary.json", json.dumps(self.r, ensure_ascii=False, indent=1))
-        write_text(self.base + ".summary.md", self.md())
+        save_summary(self.srts[0], self.r, self.nm, self.srts, self.app.media_of_srt(self.srts[0]) or find_media(self.srts[0]))
+
+    def open_html(self):
+        """圖表版:舊的整理結果沒有表格與圖時,問要不要現在補做(只多一個 AI 步驟)"""
+        if not self.r: return self.status.config(text="還沒有整理結果")
+        if "visuals" not in self.r and self.r.get("timeline") and not self.busy and messagebox.askyesno(
+                "圖表版", "這份整理還沒有表格與流程圖。\n要現在讓 AI 補做嗎?(只看內容時間軸,不用重新整理)\n\n選「否」直接開啟,只有統計圖。", parent=self):
+            return self.add_visuals()
+        p = self.base + ".summary.html"
+        try: self.save_result()
+        except OSError as e: return self.status.config(text=f"寫入失敗:{e}")
+        webbrowser.open(pathlib.Path(p).resolve().as_uri())
+        self.status.config(text=f"已用瀏覽器開啟 {os.path.basename(p)}")
+
+    def add_visuals(self):
+        c, r, dp = self.options(), self.r, self.app.cur_dict_path()
+        log = self.start("找適合用表格與圖呈現的內容...")
+        lib = {m["name"]: m for m in load_members()}
+        ms = [lib.get(n) or new_member(n) for n in r.get("members") or []]
+
+        def work():
+            try:
+                tl = c.get("sum_tl", "zh-TW")
+                ai = AI(summary_cfg(c), log, self.cancel)
+                v = make_visuals(ai, r["timeline"], TL_NAME.get(tl, tl), ms, log, host=r.get("host") or "")
+                v = clean_summary(dict(visuals=v), ai, json.dumps(r["timeline"], ensure_ascii=False), list(lib) + known_names(dp), tl, ms, log,
+                                  None if ms or not r.get("host") else find_member(r["host"]) or new_member(r["host"]))["visuals"]
+                v, err = norm_visuals(v, r["timeline"], ms), None
+            except Exception as e:
+                v, err = None, str(e)
+            self.after(0, done, v, err)
+
+        def done(v, err):
+            if not self.winfo_exists(): return
+            self.finish()
+            if err: return self.status.config(text=f"補做表格與圖失敗:{err}")
+            self.r["visuals"] = v; self.show(); self.open_html()
+        threading.Thread(target=work, daemon=True).start()
 
     def refix(self):
         if self.busy or not self.r: return
@@ -9354,6 +13167,7 @@ class SummaryWindow(tk.Toplevel):
         a = self.app.ai_set
         a["sum_layout"] = SUM_LAYOUT_ITEMS[self.layout.current()][1]
         a["sum_detail"] = SUM_DETAIL_ITEMS[self.detail.current()][1]
+        a["sum_visual"] = bool(self.vis.get())
         self.app.save_settings()
         # 直播類型 / 遊戲只用在這次(不存回設定)
         v = SUM_TYPE_ITEMS[self.typ.current()][1]
@@ -9371,7 +13185,7 @@ class SummaryWindow(tk.Toplevel):
         self.status.config(text=label)
         return lambda t: self.after(0, lambda: self.winfo_exists() and self.status.config(text=t))
 
-    def run(self, skip_game_check=False):
+    def run(self, skip_game_check=False, skip_host=False):
         if self.busy: return
         t, g, _ = self.cur_type()
         dp0 = self.app.cur_dict_path()
@@ -9379,6 +13193,8 @@ class SummaryWindow(tk.Toplevel):
             if messagebox.askyesno("遊戲名詞", f"這場是「{g}」的遊戲實況,還沒有這個遊戲的遊戲名詞。\n"
                                    "要先讓 AI 找出角色名、地名等專有名詞與常用譯名,確認後再整理嗎?\n(選「否」直接整理)", parent=self):
                 return GameTermsDialog(self, g, then_run=True)
+        if not self.app.dict_check(self.srts, self) or not self.app.member_check(self.srts, self, self.open_speakers): return
+        if not skip_host and not self.host.get().strip() and not self.app.host_check(self.srts, self, lambda: self.winfo_exists() and self.run(True, True)): return
         c, dp, srts = self.options(), self.app.cur_dict_path(), list(self.srts)
         log = self.start("準備 AI 中...")
 
@@ -9433,7 +13249,7 @@ class SummaryWindow(tk.Toplevel):
         self.finish()
         if err: return self.status.config(text=f"找建議失敗:{err}")
         self.nm = r; self.show()
-        if self.r: write_text(self.base + ".summary.md", self.md())  # .md 也補上建議
+        if self.r: self.save_result()  # .md 也補上建議
         self.status.config(text=f"找到字典建議 {len(r['dict'])} 個、術語建議 {len(r['terms'])} 個")
 
     def add_dict(self):
@@ -9477,6 +13293,7 @@ class SummaryWindow(tk.Toplevel):
         if self.busy:
             if not messagebox.askyesno("整理中", "還在整理,要停止並關閉嗎?", parent=self): return
             self.cancel.set()
+        if self.player: self.player.close()
         self.destroy()
 
 
@@ -9609,9 +13426,7 @@ class LyricsWindow(tk.Toplevel):
         if not f:
             self.llbl.config(text=f"歌詞資料夾沒有「{x['title']}」:請把歌詞貼在上面(每行一句),對齊後可以按「存進歌詞資料夾」")
             return
-        try: t = open(f, encoding="utf-8-sig").read()
-        except UnicodeDecodeError: t = open(f, encoding="cp932", errors="replace").read()
-        self.ltext.delete("1.0", "end"); self.ltext.insert("1.0", "\n".join(lyrics_lines(t)))
+        self.ltext.delete("1.0", "end"); self.ltext.insert("1.0", "\n".join(read_lyrics_file(f)))
         self.llbl.config(text=f"歌詞:{os.path.basename(f)}")
 
     def save_lyrics(self):
@@ -9700,62 +13515,135 @@ class LyricsWindow(tk.Toplevel):
 
 
 class AiFixWindow(tk.Toplevel):
-    """校對視窗的 AI 校正建議:逐條或全部採用、略過;採用可以 Ctrl+Z 復原"""
+    """校對視窗的 AI 校正建議:邊聽邊比對,可以改寫後採用、略過;採用可以 Ctrl+Z 復原"""
 
     def __init__(self, pw):
         super().__init__(pw)
         self.pw = pw
         self.withdraw(); self.title("AI 校正建議"); self.transient(pw)
+        self.player = ClipPlayer(self, lambda t: self.winfo_exists() and self.say.config(text=t))
         pad = dict(padx=6, pady=3)
         self.info = ttk.Label(self, text="", foreground="#666"); self.info.pack(anchor="w", **pad)
+        bar = ttk.Frame(self); bar.pack(side="bottom", fill="x", **pad)
+        ttk.Button(bar, text="採用選取 (Enter)", command=self.adopt).pack(side="left")
+        ttk.Button(bar, text="略過選取 (Del)", command=self.skip).pack(side="left", padx=4)
+        self.btn_all = ttk.Button(bar, text="全部採用", command=lambda: self.adopt(all_=True)); self.btn_all.pack(side="left")
+        ttk.Button(bar, text="關閉", command=self.close).pack(side="right")
+        ttk.Label(bar, text="橘色 = 可能聽錯,但沒有建議寫法", foreground="#b36b00").pack(side="left", padx=8)
+        # 播放與比對:標出改了哪些字,可以直接改成聽到的內容再採用
+        bx = ttk.Frame(self); bx.pack(side="bottom", fill="x", **pad)
+        b = ttk.Frame(bx); b.pack(fill="x")
+        ttk.Button(b, text="▶ 播放這句 (空白鍵)", command=self.play).pack(side="left")
+        ttk.Button(b, text="▶ 連前後句", command=lambda: self.play(around=True)).pack(side="left", padx=4)
+        ttk.Button(b, text="■ 停止", command=self.player.stop).pack(side="left")
+        self.auto = tk.BooleanVar(value=getattr(pw.app, "fix_auto", True))
+        ttk.Checkbutton(b, text="選取時自動播放", variable=self.auto, command=lambda: setattr(pw.app, "fix_auto", self.auto.get())).pack(side="left", padx=8)
+        self.say = ttk.Label(b, text="", foreground="#0b5394"); self.say.pack(side="left", padx=4)
+        self.cmp = tk.Text(bx, height=2, wrap="word", font=("Microsoft JhengHei UI", 12), padx=6, pady=4, relief="flat", background="#f7f7f7")
+        self.cmp.tag_configure("k", foreground="#888"); self.cmp.tag_configure("a", foreground="#c0392b", overstrike=True); self.cmp.tag_configure("b", foreground="#1e7e34", font=("Microsoft JhengHei UI", 12, "bold"))
+        self.cmp.pack(fill="x", pady=3); self.cmp.config(state="disabled")
+        b = ttk.Frame(bx); b.pack(fill="x")
+        ttk.Label(b, text="改成").pack(side="left")
+        self.ent = ttk.Entry(b, font=("Microsoft JhengHei UI", 12)); self.ent.pack(side="left", fill="x", expand=True, padx=4)
+        help_icon(b, "先填 AI 的建議;聽了之後可以改成正確的內容,再按 Enter 採用。\n沒有建議寫法的句子也可以在這裡直接改").pack(side="left")
         fr = ttk.Frame(self); fr.pack(fill="both", expand=True, **pad)
-        self.tree = ttk.Treeview(fr, columns=("no", "old", "new"), show="headings", selectmode="extended", height=8)
-        for c, t, w in (("no", "#", 55), ("old", "目前", 380), ("new", "AI 建議", 380)):
-            self.tree.heading(c, text=t); self.tree.column(c, width=px(w), anchor="w", stretch=c != "no")
+        self.tree = ttk.Treeview(fr, columns=("no", "time", "old", "new", "why"), show="headings", selectmode="extended", height=8)
+        for c, t, w in (("no", "#", 50), ("time", "時間", 70), ("old", "目前", 300), ("new", "AI 建議", 300), ("why", "沒有自動套用的原因", 190)):
+            self.tree.heading(c, text=t); self.tree.column(c, width=px(w), anchor="w", stretch=c in ("old", "new"))
         self.tree.tag_configure("unsure", foreground="#b36b00")
         sb = ttk.Scrollbar(fr, orient="vertical", command=self.tree.yview); self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True); sb.pack(side="right", fill="y")
+        sb.pack(side="right", fill="y"); self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.on_sel)
-        self.tree.bind("<Double-1>", lambda e: self.pw.play())
-        bar = ttk.Frame(self); bar.pack(fill="x", **pad)
-        ttk.Button(bar, text="採用選取 (Enter)", command=self.adopt).pack(side="left")
-        ttk.Button(bar, text="全部採用", command=lambda: self.adopt(all_=True)).pack(side="left", padx=4)
-        ttk.Button(bar, text="略過選取 (Del)", command=self.skip).pack(side="left")
-        ttk.Label(bar, text="橘色 = AI 覺得可疑但沒有建議寫法,可以播放後手動修改或用 Ctrl+R 重新辨識", foreground="#b36b00").pack(side="left", padx=8)
+        self.tree.bind("<Double-1>", lambda e: self.play())
+        self.tree.bind("<space>", lambda e: (self.play(), "break")[1])
         self.tree.bind("<Return>", lambda e: self.adopt())
+        self.ent.bind("<Return>", lambda e: self.adopt())
         self.tree.bind("<Delete>", lambda e: self.skip())
+        self.protocol("WM_DELETE_WINDOW", self.close)
         install_ime_fix(self)
-        fit_window(self, 900, 420, parent=pw, min_w=600, min_h=260)
+        fit_window(self, 1000, 560, parent=pw, min_w=720, min_h=400)
         self.deiconify()
+        self.first = True
         self.refresh()
 
-    def refresh(self):
+    def close(self):
+        self.player.close(); self.destroy()
+
+    def refresh(self, at=0):
         self.tree.delete(*self.tree.get_children())
         for k, it in enumerate(self.pw.ai_items):
             i = self.pw.ai_index(it)
             if i is None: continue
-            self.tree.insert("", "end", iid=str(k), values=(i + 1, flat(it["old"]), it["new"] or "(可疑,沒有建議寫法)"),
+            self.tree.insert("", "end", iid=str(k), values=(i + 1, hms(it["start"]), flat(it["old"]), it["new"] or "(可能聽錯,沒有建議寫法)", it.get("why") or ""),
                              tags=("unsure",) if not it["new"] else ())
-        n = len(self.tree.get_children())
-        self.info.config(text=f"{n} 條建議({self.pw.ai_meta.get('model', '')} {self.pw.ai_meta.get('created', '')})"
-                              + ";字幕已修改過的段落不再列出")
-        if n: self.tree.selection_set(self.tree.get_children()[0]); self.tree.focus(self.tree.get_children()[0])
+        ks = self.tree.get_children()
+        self.info.config(text=f"{len(ks)} 條建議({self.pw.ai_meta.get('model', '')} {self.pw.ai_meta.get('created', '')})"
+                              + ";字幕已修改過的段落不再列出" + ("" if self.pw.media else ";找不到影音檔,請在校對視窗按「選擇媒體檔」才能播放"))
+        if ks:
+            k = ks[min(at, len(ks) - 1)]
+            self.tree.selection_set(k); self.tree.focus(k); self.tree.see(k); self.tree.focus_set()
+        else: self.compare("", ""); self.ent.delete(0, "end")
         self.pw.mark_ai()
 
-    def on_sel(self, _=None):
+    def item(self):
         sel = self.tree.selection()
-        if len(sel) == 1:
-            i = self.pw.ai_index(self.pw.ai_items[int(sel[0])])
-            if i is not None: self.pw.select(i, play=False)
+        return self.pw.ai_items[int(sel[0])] if len(sel) == 1 else None
+
+    def on_sel(self, _=None):
+        it = self.item()
+        if not it: return
+        i = self.pw.ai_index(it)
+        if i is None: return
+        self.pw.select(i, play=False); self.tree.focus_set()
+        self.compare(flat(it["old"]), it["new"])
+        self.ent.delete(0, "end"); self.ent.insert(0, it["new"] or flat(it["old"]))
+        if self.auto.get() and not self.first: self.play()  # 剛開視窗時不要突然出聲
+        self.first = False
+
+    def compare(self, a, b):
+        """上面是目前的字幕、下面是建議;改掉的字紅色刪除線,新的字綠色"""
+        t = self.cmp
+        t.config(state="normal"); t.delete("1.0", "end")
+        ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if b else [("equal", 0, len(a), 0, 0)]
+        t.insert("end", "目前  ", "k")
+        for op, i1, i2, _, _ in ops: t.insert("end", a[i1:i2], () if op == "equal" else "a")
+        t.insert("end", "\n建議  ", "k")
+        if b:
+            for op, _, _, j1, j2 in ops: t.insert("end", b[j1:j2], () if op == "equal" else "b")
+        elif a: t.insert("end", "(沒有,請聽聽看)", "k")
+        t.config(state="disabled")
+
+    def play(self, around=False):
+        it = self.item()
+        i = self.pw.ai_index(it) if it else None
+        if i is None: return
+        if not self.pw.media: return self.say.config(text="找不到影音檔,請在校對視窗按「選擇媒體檔」")
+        self.pw.stop_sound()
+        S = self.pw.segs
+        a, b = (S[max(i - 1, 0)]["start"], S[min(i + 1, len(S) - 1)]["end"]) if around else (S[i]["start"], S[i]["end"])
+        self.player.play(self.pw.media, max(min(a, S[i]["start"] - 0.4), 0), b + 0.4, self.pw.vol_value() / 100)
 
     def adopt(self, all_=False):
         ks = [int(k) for k in (self.tree.get_children() if all_ else self.tree.selection())]
+        if not ks: return
+        bad = [k for k in ks if self.pw.ai_items[k].get("why") and self.pw.ai_items[k]["new"]]
+        if all_ and bad and not messagebox.askyesno("全部採用", f"有 {len(bad)} 條是程式沒把握的建議(原因列在最右邊),很可能改錯。\n確定不逐條聽過就全部採用?", parent=self): return
+        at = self.tree.index(str(ks[0]))
+        it = self.item() if not all_ else None
+        if it:  # 改成使用者填的內容
+            v = self.ent.get().strip()
+            if v and v != flat(it["old"]): it["new"] = v
+        self.player.stop()
         self.pw.ai_adopt(ks)
-        self.refresh()
+        self.refresh(at)
 
     def skip(self):
-        self.pw.ai_drop([int(k) for k in self.tree.selection()])
-        self.refresh()
+        ks = self.tree.selection()
+        if not ks: return
+        at = self.tree.index(ks[0])
+        self.player.stop()
+        self.pw.ai_drop([int(k) for k in ks])
+        self.refresh(at)
 
 
 class ModelListWindow(tk.Toplevel):
@@ -9772,14 +13660,14 @@ class ModelListWindow(tk.Toplevel):
         for c, t, w in (("name", "名稱", 160), ("kind", "類型", 70), ("src", "來源", 260), ("note", "說明", 300)):
             self.tree.heading(c, text=t); self.tree.column(c, width=px(w), anchor="w")
         self.tree.pack(fill="both", expand=True, padx=10, pady=6)
-        ttk.Label(self, text="自訂模型(與 live-caption 的寫法相同):", font=("", 10, "bold")).pack(anchor="w", padx=10)
+        ttk.Label(self, text="自訂模型:", font=("", 10, "bold")).pack(anchor="w", padx=10)
         self.text = tk.Text(self, height=8, wrap="none", font=("Consolas", 10), undo=True)
         self.text.pack(fill="both", padx=10)
         self.text.insert("1.0", app.custom_models or CUSTOM_TEMPLATE)
         self.err = ttk.Label(self, text="", foreground="#c0392b", wraplength=px(700), justify="left"); self.err.pack(anchor="w", padx=10)
         bar = ttk.Frame(self); bar.pack(fill="x", padx=10, pady=8)
-        ttk.Button(bar, text="儲存自訂模型", command=self.save).pack(side="right")
-        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bar, text="關閉", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="儲存自訂模型", command=self.save).pack(side="right", padx=4)
         install_ime_fix(self)
         self.show(app.model_cat)
         fit_window(self, 860, 640, parent=app, min_w=560, min_h=420)
@@ -9921,7 +13809,10 @@ class App(tk.Tk):
             ttk.Checkbutton(fr, text=label, variable=self.fmt[k]).pack(side="left", padx=4)
         ttk.Label(f, text="輸出資料夾").grid(row=3, column=0, sticky="e")
         self.outdir = ttk.Entry(f, width=55); self.outdir.grid(row=3, column=1, columnspan=3, sticky="w", padx=4)
-        ttk.Button(f, text="瀏覽", command=self.pick_out).grid(row=3, column=4, sticky="w")
+        fr = ttk.Frame(f); fr.grid(row=3, column=4, sticky="w")
+        ttk.Button(fr, text="瀏覽", command=self.pick_out).pack(side="left")
+        b = ttk.Button(fr, text="開啟", command=self.open_outdir); b.pack(side="left", padx=4)
+        Tip(b, "開啟輸出資料夾;留空時開啟清單中選取檔案的所在資料夾(沒有選取就用第一個檔案)")
         ttk.Label(f, text="(留空 = 與原檔同資料夾)").grid(row=4, column=1, sticky="w")
         self.dedupe = tk.BooleanVar(value=True)
         self.blacklist = tk.BooleanVar(value=True)  # 過濾辨識幻覺(設定存成 garbage,舊版的 blacklist 不沿用)
@@ -10037,13 +13928,30 @@ class App(tk.Tk):
         cb = ttk.Checkbutton(row, text="整理摘要 / 章節", variable=self.ai_sum); cb.pack(side="left", padx=(12, 0))
         Tip(cb, "輸出 標題.summary.md:摘要、重點、時間軸、YouTube 章節、建議加入字典的寫法、可疑句")
         row = ttk.Frame(f); row.pack(fill="x", padx=6, pady=2)
-        self.ai_lbl = ttk.Label(row, text="", foreground="#0b5394"); self.ai_lbl.pack(side="left")
+        ttk.Label(row, text="多人連動").pack(side="left")
+        self.collab_cb = ttk.Combobox(row, values=[x for x, _ in COLLAB_ITEMS], state="readonly", width=6)
+        self.collab_cb.current(0); self.collab_cb.pack(side="left", padx=4)
+        help_icon(row, "好幾個人一起的直播:標出誰在說話,摘要寫出是哪一位說的、做的\n"
+                       "• 自動:標題或說明欄看得出有兩位以上的成員時啟用\n"
+                       "• 開啟:一律啟用;找不到名單時會列在「待補清單」請你填\n"
+                       "• 關閉:照單人直播處理\n"
+                       "第一次要在校對視窗的「說話者...」指定每個人的聲音,之後同樣的成員會自動標註;\n"
+                       "不確定是誰說的就不標註。標註存在 .spk.srt,原本的 .srt 不會改").pack(side="left")
+        self.spk_bi = tk.BooleanVar(value=True)
+        cb = ttk.Checkbutton(row, text="雙語字幕標註說話者", variable=self.spk_bi, command=lambda: SPK_BI.update(on=self.spk_bi.get())); cb.pack(side="left", padx=(12, 0))
+        Tip(cb, "在 .bi.srt 的原文前面加上名字,例:しゅり\uff1a白ワイン買ってきました")
+        ttk.Button(row, text="成員表...", command=lambda: MembersWindow(self)).pack(side="left", padx=(12, 0))
+        row = ttk.Frame(f); row.pack(fill="x", padx=6, pady=2)
         ttk.Button(row, text="整理...", command=self.open_summary).pack(side="right")
         ttk.Button(row, text="對既有字幕執行...", command=self.ai_existing).pack(side="right", padx=4)
         self.btn_resume = ttk.Button(row, text="繼續未完成", command=self.ai_resume, state="disabled")
         self.btn_resume.pack(side="right")
         Tip(self.btn_resume, "上次出錯或按停止而沒做完的 AI 後製,從中斷處接著做(已完成的批次不會重跑)")
-        ttk.Button(row, text="AI 設定...", command=lambda: AiSettingsWindow(self)).pack(side="right")
+        ttk.Button(row, text="AI 設定", command=lambda: AiSettingsWindow(self)).pack(side="right", padx=(0, 4))
+        # 按鈕先排、說明最後排:模型名稱太長時縮短的是說明文字,不會擠掉按鈕
+        self.ai_lbl = ttk.Label(row, text="", width=1, foreground="#0b5394"); self.ai_lbl.pack(side="left", fill="x", expand=True)
+        self.ai_lbl_tip, self.ai_lbl_text = Tip(self.ai_lbl, ""), ""
+        self.ai_lbl.bind("<Configure>", lambda e: self.fit_ai_lbl())
 
         f = ttk.LabelFrame(body, text="6. 檔案"); f.pack(fill="both", expand=True, **pad)
         bar = ttk.Frame(f); bar.pack(fill="x")
@@ -10275,6 +14183,9 @@ class App(tk.Tk):
         put("ai", lambda v: self.ai_set.update({k: x for k, x in v.items() if k in AI_DEFAULTS}) if isinstance(v, dict) else None)
         self.ai_fix_cb.current([y for _, y in FIX_MODES].index(self.ai_set["fix"]) if self.ai_set["fix"] in [y for _, y in FIX_MODES] else 0)
         self.ai_tr.set(bool(self.ai_set["tr"])); self.ai_sum.set(bool(self.ai_set["summary"]))
+        cv = [y for _, y in COLLAB_ITEMS]
+        self.collab_cb.current(cv.index(self.ai_set.get("collab")) if self.ai_set.get("collab") in cv else 0)
+        self.spk_bi.set(bool(self.ai_set.get("spk_bi", True))); SPK_BI["on"] = self.spk_bi.get()
         self.refresh_ai()
         if "model_name" not in s: put("model", self.model_cb.current)
         self.refresh_ext()
@@ -10315,6 +14226,18 @@ class App(tk.Tk):
             self.dict_editor.lift(); self.dict_editor.focus_force()
         else:
             self.dict_editor = DictEditor(self, p)
+
+    def open_outdir(self):
+        d = self.outdir.get().strip()
+        if not d:
+            sel = self.lb.curselection()
+            if not self.lb.size(): return messagebox.showinfo("提示", "輸出資料夾留空時會跟原檔放在一起,請先加入檔案")
+            d = os.path.dirname(self.lb.get(sel[0] if sel else 0))
+        elif not os.path.isdir(d):
+            if not messagebox.askyesno("開啟輸出資料夾", f"資料夾還不存在,要建立嗎?\n{d}"): return
+            try: os.makedirs(d, exist_ok=True)
+            except OSError as e: return messagebox.showerror("錯誤", f"無法建立資料夾:{e}")
+        if os.path.isdir(d) and os.name == "nt": os.startfile(d)
 
     def open_dict_dir(self):
         os.makedirs(DICT_DIR, exist_ok=True)
@@ -10408,6 +14331,9 @@ class App(tk.Tk):
         first = self.lb.get(0) if self.lb.size() else ""
         init = self.outdir.get().strip() or (os.path.dirname(first) if first else None)
         f = filedialog.askopenfilename(title="選擇要校對的字幕", filetypes=[("SRT 字幕", "*.srt")], initialdir=init)
+        if f and f.lower().endswith(SIDE_SRT) and main_srt(f) != f and messagebox.askyesno(
+                "校對字幕", "這是雙語或標註說話者的字幕。\n要改開原字幕嗎?(建議:在這裡改文字與說話者,雙語字幕可以用「更新雙語字幕」跟著更新)\n\n選「否」照樣開這個檔案,例如只想改譯文。"):
+            f = main_srt(f)
         if f: ProofWindow(self, f)
 
     def on_close(self):
@@ -10531,8 +14457,58 @@ class App(tk.Tk):
     # ---------- AI 後製 ----------
     def ai_store(self):
         # 主視窗的勾選狀態寫回 AI 設定(一起存進 settings.json)
-        self.ai_set.update(fix=FIX_MODES[max(self.ai_fix_cb.current(), 0)][1], tr=self.ai_tr.get(), summary=self.ai_sum.get())
+        self.ai_set.update(fix=FIX_MODES[max(self.ai_fix_cb.current(), 0)][1], tr=self.ai_tr.get(), summary=self.ai_sum.get(),
+                           collab=COLLAB_ITEMS[max(self.collab_cb.current(), 0)][1], spk_bi=self.spk_bi.get())
+        SPK_BI["on"] = self.spk_bi.get()
         return self.ai_set
+
+    def dict_check(self, files, parent=None):
+        """修正字典看起來是別人的 → 開始前先問;回傳要不要繼續(選「改成不使用」時會切換字典)"""
+        w = dict_owner_warn(self.cur_dict_path(), list(files))
+        if not w: return True
+        r = messagebox.askyesnocancel("修正字典可能選錯了", w + "\n\n「是」這次改成不使用字典\n「否」照樣使用\n「取消」先不要開始,回去選字典", parent=parent or self)
+        if r is None: return False
+        if r: self.dict_cb.set(self.dict_cb["values"][0]); self.save_settings()
+        return True
+
+    def host_check(self, srts, parent, then, media=None):
+        """單人直播還不確定主播是誰:先開確認視窗,確認或跳過後才接著做 then;回傳 True = 不用問,直接開始"""
+        media = media or self.media_of_srt(srts[0]) or find_media(srts[0])
+        if collab_info(srts, self.ai_set, media)["on"]: return True
+        if any(chan_hit(ch, file_chan(srts[0], {})) for ch in term_channels(load_terms(self.cur_dict_path())) if ch.get("name")): return True
+        if not host_member(srts, media)[2]: return True
+        HostDialog(parent, self, srts, media, then)
+        return False
+
+    def member_check(self, srts, parent, open_, mode=None):
+        """多人連動的名單還沒確認:先問要不要確認(未確認的名字不會寫進摘要);回傳 False = 先不要開始"""
+        col = collab_info(srts, self.ai_set, self.media_of_srt(srts[0]) or find_media(srts[0]), mode)
+        if not col["on"] or col["ok"]: return True
+        names, cut = [m["name"] for m in col["members"]], cut_names(srts)
+        w = "這場看起來是多人連動,成員名單還沒確認:\n\n" + ("\n".join(
+            f"• {n}" + ("(看起來不是人名)" if odd_name(n) else "(標題被截斷,可能不完整)" if n in cut else "") for n in names) or "(標題裡找不到名字)")
+        r = messagebox.askyesnocancel("先確認成員", w + "\n\n「是」先確認名單(建議,只要做一次)\n「否」直接開始,只使用成員表裡已經有的名字\n「取消」先不要開始", parent=parent)
+        if r: open_()
+        return r is False
+
+    def rename_in_summary(self, srt):
+        """成員改名後,這個字幕已經整理好的摘要直接換名字;回傳有沒有改"""
+        p = sub_base(srt) + ".summary.json"
+        w = next((w for w in self.winfo_children() if isinstance(w, SummaryWindow) and w.winfo_exists() and w.base == sub_base(srt)), None)
+        r = w.r if w and w.r else load_json(p, {})
+        if not r or not rename_summary(r): return False
+        try: save_summary(srt, r, load_names(srt), src=self.media_of_srt(srt) or find_media(srt))
+        except OSError: return False
+        if w and not w.busy: w.show()
+        return True
+
+    def pick_main(self, p, parent=None):
+        """選到雙語 / 標註字幕:改用原字幕;沒有原字幕時問要不要取出原文另存。回傳要用的字幕(取消 = 空白)"""
+        m = main_srt(p)
+        if m != p or not p.lower().endswith(SIDE_SRT): return m
+        n = os.path.basename(p)
+        if not messagebox.askyesno("找不到原字幕", f"「{n}」是雙語或標註說話者的字幕,旁邊沒有原字幕。\n\n要取出裡面的原文,另存成原字幕(.srt)再整理嗎?", parent=parent or self): return ""
+        return srt_from_bi(p)
 
     def ai_tasks(self):
         a = self.ai_store()
@@ -10542,14 +14518,26 @@ class App(tk.Tk):
         a = self.ai_set
         eng = {"google": "Google 翻譯", "deepl": "DeepL"}.get(a.get("tr_engine"), "AI")
         tl = dict((y, x) for x, y in AI_TL).get(a.get("tl"), a.get("tl"))
-        try: self.ai_lbl.config(text=f"AI 來源:{AI(a).label()}|翻譯:{eng} → {tl}")
+        self.ai_lbl_text = f"AI 來源:{AI(a).label()}|翻譯:{eng} → {tl}"
+        self.ai_lbl_tip.text = f"AI 來源:{AI(a).label()}\n翻譯:{eng} → {tl}"
+        try: self.fit_ai_lbl()
         except tk.TclError: pass
+
+    def fit_ai_lbl(self):
+        # 放不下時縮短模型名稱的中間,後面的翻譯引擎與語言保留
+        a, _, b = self.ai_lbl_text.partition("|")
+        w, f, t = self.ai_lbl.winfo_width() - px(8), tkfont.nametofont("TkDefaultFont"), self.ai_lbl_text
+        n = len(a)
+        while n > 8 and f.measure(t) > w:
+            n -= 1; t = a[:n].rstrip() + "\u2026|" + b
+        self.ai_lbl.config(text=t)
 
     def ai_existing(self):
         first = self.lb.get(0) if self.lb.size() else ""
         fs = filedialog.askopenfilenames(title="選擇要做 AI 後製的字幕", filetypes=[("SRT 字幕", "*.srt")],
                                          initialdir=self.outdir.get().strip() or (os.path.dirname(first) if first else None))
-        fs = [f for f in fs if not f.lower().endswith((".bi.srt", ".orig.srt", ".partial.srt"))]
+        fs = [self.pick_main(f) for f in fs if not f.lower().endswith((".orig.srt", ".partial.srt"))]
+        fs = list(dict.fromkeys(f for f in fs if f))
         if fs: AiRunDialog(self, fs)
 
     def open_summary(self):
@@ -10559,7 +14547,10 @@ class App(tk.Tk):
             first = self.lb.get(0) if self.lb.size() else ""
             s = filedialog.askopenfilename(title="選擇要整理的字幕", filetypes=[("SRT 字幕", "*.srt")],
                                            initialdir=self.outdir.get().strip() or (os.path.dirname(first) if first else None))
-        if s: SummaryWindow(self, s)
+        m = self.pick_main(s) if s else ""
+        if m:
+            w = SummaryWindow(self, m)
+            if m != s: w.merge_lbl.config(text="已改用原字幕(含說話者標註)")
 
     def run_ai_job(self, srts, tasks, label):
         """srts:字幕清單(全部做 tasks),或 [(字幕, tasks), ...](「繼續未完成」每個字幕的項目可能不同)"""
@@ -10786,6 +14777,7 @@ class App(tk.Tk):
         if not self.refresh_env(): return messagebox.showinfo("提示", "請先安裝環境")
         fm = [k for k, v in self.fmt.items() if v.get()]
         if not fm: return messagebox.showinfo("提示", "請至少選一種輸出格式")
+        if not self.dict_check(files): return
         cfg = self.build_cfg(files)
         if cfg["model"] in EXT_MODELS:
             if not ext_ready(cfg["model"]):
@@ -10930,14 +14922,16 @@ class App(tk.Tk):
                     for s_ in v.get("srts") or []:
                         p_ = sub_base(s_) + ".summary.json"
                         try:
-                            if os.path.getmtime(p_) < self.ai_t0 - 1: continue
-                            td = summary_todos(norm_summary(json.load(open(p_, encoding="utf-8"))), self.ai_set, self.cur_dict_path(), s_)
+                            if os.path.getmtime(p_) < self.ai_t0 - 1: raise OSError
+                            td = summary_todos(norm_summary(json.load(open(p_, encoding="utf-8"))), self.ai_set, self.cur_dict_path(), s_, self.media_of_srt(s_))
                         except (OSError, ValueError):
-                            continue
+                            td = [] if v["stopped"] else collab_todos(s_, self.ai_set, self.media_of_srt(s_) or find_media(s_))
                         if td: rows.append((s_, td))
                     if rows:
                         self.logp(f"有 {len(rows)} 個字幕有待補的資料,已列在「待補清單」")
                         TodoListWindow(self, rows)
+                    for w in self.winfo_children():
+                        if isinstance(w, ProofWindow): w.bi_refresh()
                     self.ai_idle(); self.refresh_marks(); self.refresh_resume()
         except queue.Empty:
             pass

@@ -13,6 +13,13 @@ cookies*.txt
 .env
 .env.*
 
+# ---------- 成員表與聲紋(個人資料)----------
+members.json
+voices.json
+spkcache/
+*.spk.json
+*.summary.html
+
 # ---------- 影音檔(著作權屬原權利人,絕對不要上傳)----------
 *.mp4
 *.mkv
